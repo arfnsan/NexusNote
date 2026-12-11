@@ -10,6 +10,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from tkinter import filedialog, messagebox
 
+from exporter import EXPORT_TYPES, export_document, export_from_file
 from themes import THEME_ORDER, THEMES, Theme
 from vault import VaultView
 from views import (
@@ -62,7 +63,11 @@ def _register_file_association() -> None:
     """Daftarkan ekstensi .nxnote & Open With ke HKCU Windows (tanpa butuh admin)."""
     if sys.platform != "win32":
         return
-    exe = Path(__file__).resolve().parent / "NexusNote.exe"
+    exe = (
+        Path(sys.executable).resolve()
+        if getattr(sys, "frozen", False)
+        else Path(__file__).resolve().parent / "NexusNote.exe"
+    )
     if not exe.is_file():
         return
     try:
@@ -303,17 +308,18 @@ class NexusNoteApp:
 
         self.btn_zoom_in = HudButton(self.cmd_bar, "A+", lambda: self.change_font_size(1), padx=6)
         self.btn_zoom_out = HudButton(self.cmd_bar, "A-", lambda: self.change_font_size(-1), padx=6)
-        self.btn_find = HudButton(self.cmd_bar, "FIND", self.toggle_find_bar, padx=8)
-        self.btn_save_as = HudButton(self.cmd_bar, "SAVE AS", self.save_file_as, padx=8)
-        self.btn_save = HudButton(self.cmd_bar, "SAVE", self.save_file, padx=10, primary=True)
-        self.btn_open = HudButton(self.cmd_bar, "OPEN", self.open_file, padx=8)
-        self.btn_new = HudButton(self.cmd_bar, "NEW", self.new_file, padx=8)
+        self.btn_find = HudButton(self.cmd_bar, "FIND", self.toggle_find_bar, padx=7)
+        self.btn_export = HudButton(self.cmd_bar, "EXPORT", self.export_active, padx=8)
+        self.btn_save_as = HudButton(self.cmd_bar, "SAVE AS", self.save_file_as, padx=7)
+        self.btn_save = HudButton(self.cmd_bar, "SAVE", self.save_file, padx=9, primary=True)
+        self.btn_open = HudButton(self.cmd_bar, "OPEN", self.open_file, padx=7)
+        self.btn_new = HudButton(self.cmd_bar, "NEW", self.new_file, padx=7)
 
         for b in (
             self.btn_zoom_in, self.btn_zoom_out, self.btn_find,
-            self.btn_save_as, self.btn_save, self.btn_open, self.btn_new,
+            self.btn_export, self.btn_save_as, self.btn_save, self.btn_open, self.btn_new,
         ):
-            b.pack(side="right", padx=(5, 0))
+            b.pack(side="right", padx=(4, 0))
 
         self.cmd_div = tk.Frame(self.right_pane, height=1)
         self.cmd_div.pack(fill="x")
@@ -397,6 +403,8 @@ class NexusNoteApp:
             "<Control-s>": self.save_file,
             "<Control-Shift-S>": self.save_file_as,
             "<Control-Shift-s>": self.save_file_as,
+            "<Control-Shift-X>": self.export_active,
+            "<Control-Shift-x>": self.export_active,
             "<Control-f>": self.toggle_find_bar,
             "<Control-F>": self.toggle_find_bar,
             "<Control-t>": self.cycle_theme,
@@ -450,6 +458,7 @@ class NexusNoteApp:
                     on_browse_open=self.open_file,
                     on_pin_toggle=self._toggle_pin,
                     on_archive_toggle=self._toggle_archive,
+                    on_export_file=self.export_from_vault,
                     on_remove_entry=self._remove_recent,
                     on_delete_disk=self._delete_file_disk,
                     on_toast=self._show_toast,
@@ -698,7 +707,7 @@ class NexusNoteApp:
 
         for b in (
             self.btn_side, self.btn_new, self.btn_open, self.btn_save,
-            self.btn_save_as, self.btn_find, self.btn_zoom_out, self.btn_zoom_in,
+            self.btn_save_as, self.btn_export, self.btn_find, self.btn_zoom_out, self.btn_zoom_in,
             self.btn_rep_all, self.btn_close_find,
         ):
             b.apply_style(**kw)
@@ -848,6 +857,55 @@ class NexusNoteApp:
         if not chosen:
             return False
         return self._write_file(Path(chosen))
+
+    def export_active(self) -> bool:
+        """Ekspor tab aktif ke HTML / RTF Word / TXT polos / MD untuk dibagikan ke PC lain."""
+        tab = self.active_tab
+        if tab is None or self.active_view is None:
+            self._show_toast("PILIH TAB CATATAN UNTUK EKSPOR")
+            return False
+        stem = tab.path.stem if tab.path else (str(self.active_view.get_meta().get("t", "")).strip() or f"nexus_{tab.mode}")
+        safe_stem = "".join(c if c not in r'\/:*?"<>|' else "_" for c in stem)
+        chosen = filedialog.asksaveasfilename(
+            parent=self.root,
+            title="Ekspor untuk Dibagikan (HTML / Word RTF / TXT / MD)",
+            defaultextension=".html",
+            initialfile=f"{safe_stem}.html",
+            filetypes=EXPORT_TYPES,
+        )
+        if not chosen:
+            return False
+        dest = Path(chosen)
+        try:
+            export_document(
+                dest,
+                mode=tab.mode,
+                text=self.active_view.dump_text(),
+                meta=self.active_view.get_meta(),
+            )
+        except OSError as err:
+            messagebox.showerror("Export Failed", str(err), parent=self.root)
+            return False
+        self._show_toast(f"EXPORTED // {dest.name}")
+        return True
+
+    def export_from_vault(self, src: Path) -> None:
+        chosen = filedialog.asksaveasfilename(
+            parent=self.root,
+            title=f"Ekspor '{src.name}' untuk Dibagikan",
+            defaultextension=".html",
+            initialfile=f"{src.stem}.html",
+            filetypes=EXPORT_TYPES,
+        )
+        if not chosen:
+            return
+        dest = Path(chosen)
+        try:
+            export_from_file(src, dest)
+        except OSError as err:
+            messagebox.showerror("Export Failed", str(err), parent=self.root)
+            return
+        self._show_toast(f"EXPORTED // {dest.name}")
 
     def _write_file(self, path: Path) -> bool:
         tab = self.active_tab

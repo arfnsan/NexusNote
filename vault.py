@@ -47,6 +47,7 @@ class VaultView(BaseView):
         on_browse_open: Callable[[], None],
         on_pin_toggle: Callable[[str], bool],
         on_archive_toggle: Callable[[str], bool],
+        on_export_file: Callable[[Path], None],
         on_remove_entry: Callable[[str], None],
         on_delete_disk: Callable[[Path], bool],
         on_toast: Callable[[str], None],
@@ -57,6 +58,7 @@ class VaultView(BaseView):
         self._on_browse_open = on_browse_open
         self._on_pin_toggle = on_pin_toggle
         self._on_archive_toggle = on_archive_toggle
+        self._on_export_file = on_export_file
         self._on_remove_entry = on_remove_entry
         self._on_delete_disk = on_delete_disk
 
@@ -330,6 +332,10 @@ class VaultView(BaseView):
         )
         key = str(path.resolve())
         menu.add_command(label="  Buka File (Tab)", command=lambda: self._on_open_file(path))
+        menu.add_command(
+            label="  Ekspor (HTML / Word / TXT)...",
+            command=lambda: self._on_export_file(path),
+        )
         menu.add_command(
             label="  Lepas Pin" if is_pin else "  Sematkan (Pin)",
             command=lambda: self._handle_pin(key),
