@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 import tkinter as tk
 from collections.abc import Callable
@@ -22,47 +23,115 @@ class ModeMeta:
 
 
 MODE_METAS: tuple[ModeMeta, ...] = (
-    ModeMeta("notes", "≡", "01 NOTES", "Dokumen & halaman", ".nxnote"),
+    ModeMeta("notes", "≡", "01 NOTES", "Dokumen & sub-bab", ".nxnote"),
     ModeMeta("list", "☑", "02 LIST", "Checklist & prioritas", ".nxnote"),
     ModeMeta("board", "■", "03 BOARD", "Kanban 3 kolom", ".nxnote"),
     ModeMeta("log", "◈", "04 LOG", "Timeline kronologis", ".nxnote"),
     ModeMeta("code", ">_", "05 CODE", "Konsol kode & raw", ".nxnote"),
 )
 MODE_ORDER: tuple[str, ...] = tuple(m.key for m in MODE_METAS)
-_HEADER_RE = re.compile(r"^<!--\s*nexus:mode=([a-z]+)\s*-->\r?\n?")
+
+_JSON_HDR_RE = re.compile(r"^<!--\s*nexus:(\{[^\n]*\})\s*-->\r?\n?")
+_LEGACY_HDR_RE = re.compile(r"^<!--\s*nexus:mode=([a-z]+)(?:\s+align=([^\s]+))?\s*-->\r?\n?")
+_CODE_EXTS = frozenset({
+    ".py", ".pyw", ".js", ".ts", ".jsx", ".tsx", ".json", ".html", ".css",
+    ".c", ".cpp", ".h", ".rs", ".go", ".java", ".sh", ".ps1", ".sql", ".yaml", ".yml", ".toml",
+})
+_RE_LOG_LINE = re.compile(r"^\[(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}(?::\d{2})?)\]\s*(?:\[(INFO|WORK|IDEA|WARN)\]\s*)?(.*)$")
+_RE_BOARD_HDR = re.compile(r"^##\s*(?:0\d\s*//\s*)?(BACKLOG|ACTIVE|DEPLOYED)\b", re.I)
+_RE_LIST_ITEM = re.compile(r"^(?:-\s*)?\[([ xX])\]\s*(?:\[(HIGH|MED|LOW)\]\s*)?(.*)$")
+_RE_BULLET_STRIP = re.compile(r"^[-*]\s+")
+_RE_BOARD_STRIP = re.compile(r"^(?:-\s*)?(?:\[[ xX]\]\s*)?")
 
 
-def pack_for_file(text: str, mode_key: str, ext: str) -> str:
-    """Sematkan penanda mode ringkas khusus untuk file .nxnote agar mode asli selalu terjaga."""
-    if ext == ".nxnote":
-        return f"<!-- nexus:mode={mode_key} -->\n{text}"
-    return text
+def pack_for_file(text: str, mode_key: str, ext: str, meta: dict | None = None) -> str:
+    """Sematkan metadata JSON ringkas khusus pada file .nxnote agar gaya WYSIWYG tetap utuh."""
+    if ext != ".nxnote":
+        return text
+    payload: dict[str, object] = {"mode": mode_key}
+    if meta:
+        payload.update({k: v for k, v in meta.items() if v})
+    hdr = json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
+    return f"<!-- nexus:{hdr} -->\n{text}"
 
 
-def unpack_from_file(raw: str, ext: str) -> tuple[str, str]:
-    """Ekstrak (mode_key, isi_bersih) saat membuka file lokal."""
-    m = _HEADER_RE.match(raw)
-    if m and m.group(1) in MODE_ORDER:
-        return m.group(1), raw[m.end() :]
-    return detect_mode(raw, ext) or "notes", raw
+def unpack_from_file(raw: str, ext: str) -> tuple[str, str, dict]:
+    """Ekstrak (mode_key, isi_bersih, meta_dict) saat membuka file lokal."""
+    jm = _JSON_HDR_RE.match(raw)
+    if jm:
+        try:
+            data = json.loads(jm.group(1))
+            mode = data.get("mode", "notes")
+            if mode in MODE_ORDER:
+                return mode, raw[jm.end() :], data
+        except ValueError:
+            pass
+    lm = _LEGACY_HDR_RE.match(raw)
+    if lm and lm.group(1) in MODE_ORDER:
+        meta: dict[str, object] = {}
+        if lm.group(2):
+            meta["a"] = {
+                k: v for tok in lm.group(2).split(",") if ":" in tok for k, v in [tok.split(":", 1)]
+            }
+        return lm.group(1), raw[lm.end() :], meta
+    return detect_mode(raw, ext), raw, {}
 
 
-def detect_mode(text: str, ext: str) -> str | None:
-    """Deteksi mode tampilan yang paling cocok saat membuka file lokal."""
-    code_exts = {
-        ".py", ".pyw", ".js", ".ts", ".jsx", ".tsx", ".json", ".html", ".css",
-        ".c", ".cpp", ".h", ".rs", ".go", ".java", ".sh", ".ps1", ".sql", ".yaml", ".yml", ".toml",
-    }
-    if ext in code_exts:
+def detect_mode(text: str, ext: str) -> str:
+    """Deteksi mode tampilan yang paling cocok untuk file teks biasa."""
+    if ext in _CODE_EXTS:
         return "code"
     if ext == ".log" or re.search(r"^\[\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}\]", text, re.M):
         return "log"
     if re.search(r"^##\s+(BACKLOG|ACTIVE|DEPLOYED)\b", text, re.M | re.I):
         return "board"
     lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
-    if lines and sum(1 for ln in lines if re.match(r"^(?:-\s*)?\[[ xX]\]", ln)) >= max(1, len(lines) // 2):
+    if lines and sum(1 for ln in lines if _RE_LIST_ITEM.match(ln)) >= max(1, len(lines) // 2):
         return "list"
     return "notes"
+
+
+def _style_toggles(btns: dict[str, HudButton], active_key: str, t: Theme) -> None:
+    """Gaya seragam untuk grup tombol toggle (filter / perataan / style)."""
+    for key, btn in btns.items():
+        active = key == active_key
+        btn.apply_style(
+            bg=t.accent_dim if active else t.surface,
+            hover_bg=t.accent_dim,
+            fg=t.accent if active else t.muted,
+            border=t.accent if active else t.border,
+            accent=t.accent,
+            accent_fg=t.accent_fg,
+        )
+
+
+def _text_search(editor: tk.Text, query: str) -> int:
+    editor.tag_remove("match", "1.0", "end")
+    if not query:
+        return 0
+    count, pos, first = 0, "1.0", None
+    while pos := editor.search(query, pos, "end", nocase=True):
+        first = first or pos
+        end = f"{pos}+{len(query)}c"
+        editor.tag_add("match", pos, end)
+        pos = end
+        count += 1
+    if first:
+        editor.see(first)
+    return count
+
+
+def _text_replace_all(editor: tk.Text, query: str, rep: str) -> int:
+    if not query:
+        return 0
+    count, pos = 0, "1.0"
+    while pos := editor.search(query, pos, "end", nocase=True):
+        end = f"{pos}+{len(query)}c"
+        editor.delete(pos, end)
+        editor.insert(pos, rep)
+        pos = f"{pos}+{len(rep)}c"
+        count += 1
+    return count
 
 
 class BaseView(tk.Frame):
@@ -77,6 +146,8 @@ class BaseView(tk.Frame):
 
     def load_text(self, text: str) -> None: ...
     def dump_text(self) -> str: return ""
+    def get_meta(self) -> dict: return {}
+    def set_meta(self, meta: dict) -> None: ...
     def apply_theme(self, theme: Theme, font_size: int) -> None: ...
     def get_telemetry(self) -> tuple[str, str]: return ("READY", "")
     def focus_main(self) -> None: self.focus_set()
@@ -85,58 +156,74 @@ class BaseView(tk.Frame):
 
 
 # ═══════════════════════════════════════════════════════════════════════════
-# 01 // NOTES VIEW — Gaya Halaman Dokumen (Referensi: Notion / Obsidian)
+# 01 // NOTES VIEW — Dokumen WYSIWYG (Bab, Sub-Bab, Multilevel List, Align)
 # ═══════════════════════════════════════════════════════════════════════════
 class NotesView(BaseView):
-    _RE_H1 = re.compile(r"^#\s+.+$", re.M)
-    _RE_H2 = re.compile(r"^#{2,3}\s+.+$", re.M)
-    _RE_QUOTE = re.compile(r"^>\s*.*$", re.M)
-    _RE_DIV = re.compile(r"^---+\s*$", re.M)
-    _RE_CODE = re.compile(r"`[^`\n]+`")
+    _RE_DIV = re.compile(r"^[─-]{3,}\s*$", re.M)
+    _RE_LIST = re.compile(r"^(\s*)(\d+(?:\.\d+)*\.|[•◦])\s+(.*)$")
+    _RE_NUM = re.compile(r"^(\s*)(\d+(?:\.\d+)*)\.\s+(.*)$")
+    _RE_BUL = re.compile(r"^(\s*)([•◦])\s+(.*)$")
+    _RE_PREFIX = re.compile(r"\s+(?:\d+(?:\.\d+)*\.|[•◦]) $")
+    _STYLES = ("normal", "h1", "h2", "h3", "quote")
+    _ALIGNS = ("left", "center", "right", "justify")
 
     def __init__(self, master: tk.Misc, on_change: Callable[[], None], on_toast: Callable[[str], None]) -> None:
         super().__init__(master, on_change, on_toast)
         self._hl_job: str | None = None
         self._loading = False
+        self._cur_style = "normal"
+        self._cur_align = "left"
 
-        # Bar format cepat di atas halaman dokumen
-        self.fmt_bar = tk.Frame(self, padx=16, pady=7)
+        # Bar format WYSIWYG (tanpa simbol # markdown): Bab, Sub-Bab, List, Perataan
+        self.fmt_bar = tk.Frame(self, padx=14, pady=6)
         self.fmt_bar.pack(fill="x")
-        self.fmt_tag = tk.Label(self.fmt_bar, text="DOC // FORMAT", font=("Cascadia Mono", 8, "bold"))
-        self.fmt_tag.pack(side="left", padx=(0, 10))
 
-        self.fmt_btns = [
-            HudButton(self.fmt_bar, "H1", lambda: self._insert_prefix("# "), padx=8, pady=2),
-            HudButton(self.fmt_bar, "H2", lambda: self._insert_prefix("## "), padx=8, pady=2),
-            HudButton(self.fmt_bar, "QUOTE", lambda: self._insert_prefix("> "), padx=8, pady=2),
-            HudButton(self.fmt_bar, "CODE", self._wrap_code, padx=8, pady=2),
-            HudButton(self.fmt_bar, "DIVIDER", lambda: self._insert_text("\n---\n"), padx=8, pady=2),
-            HudButton(self.fmt_bar, "DATE", lambda: self._insert_text(datetime.now().strftime("%Y-%m-%d ")), padx=8, pady=2),
+        self.style_btns: dict[str, HudButton] = {}
+        for key, lbl in (
+            ("h1", "BAB"),
+            ("h2", "SUB-BAB"),
+            ("h3", "SUB 2"),
+            ("normal", "TEKS"),
+            ("quote", "QUOTE"),
+        ):
+            b = HudButton(self.fmt_bar, lbl, lambda k=key: self.set_block_style(k), padx=7, pady=2)
+            b.pack(side="left", padx=(0, 4))
+            self.style_btns[key] = b
+
+        self.fmt_sep = tk.Frame(self.fmt_bar, width=1, height=18)
+        self.fmt_sep.pack(side="left", padx=5)
+
+        self.tool_btns = [
+            HudButton(self.fmt_bar, "CODE", self.toggle_inline_code, padx=7, pady=2),
+            HudButton(self.fmt_bar, "1. NUM", self.toggle_numbered_list, padx=7, pady=2),
+            HudButton(self.fmt_bar, "• LIST", self.toggle_bullet_list, padx=7, pady=2),
+            HudButton(self.fmt_bar, "DIV", lambda: self._insert_text("\n────────────────────\n"), padx=6, pady=2),
+            HudButton(self.fmt_bar, "DATE", lambda: self._insert_text(datetime.now().strftime("%Y-%m-%d ")), padx=6, pady=2),
         ]
-        for b in self.fmt_btns:
-            b.pack(side="left", padx=(0, 5))
+        for b in self.tool_btns:
+            b.pack(side="left", padx=(0, 4))
+
+        self.align_btns: dict[str, HudButton] = {}
+        for key, lbl in (("justify", "J"), ("right", "R"), ("center", "C"), ("left", "L")):
+            b = HudButton(self.fmt_bar, lbl, lambda k=key: self.set_alignment(k), padx=7, pady=2)
+            b.pack(side="right", padx=(3, 0))
+            self.align_btns[key] = b
+
+        self.align_lbl = tk.Label(self.fmt_bar, text="ALIGN", font=("Cascadia Mono", 7, "bold"))
+        self.align_lbl.pack(side="right", padx=(6, 4))
 
         self.div1 = tk.Frame(self, height=1)
         self.div1.pack(fill="x")
 
-        # Header judul dokumen bergaya Notion/Obsidian
+        # Judul dokumen (tersimpan bersih tanpa #)
         self.title_box = tk.Frame(self, padx=26, pady=12)
         self.title_box.pack(fill="x")
         self.title_var = tk.StringVar()
         self.title_entry = tk.Entry(
-            self.title_box,
-            textvariable=self.title_var,
-            font=("Segoe UI", 17, "bold"),
-            bd=0,
-            highlightthickness=0,
+            self.title_box, textvariable=self.title_var, bd=0, highlightthickness=0
         )
         self.title_entry.pack(fill="x")
-        self.title_hint = tk.Label(
-            self.title_box,
-            text="DOCUMENT TITLE",
-            font=("Cascadia Mono", 8),
-            anchor="w",
-        )
+        self.title_hint = tk.Label(self.title_box, text="DOCUMENT TITLE", font=("Cascadia Mono", 8), anchor="w")
         self.title_hint.pack(fill="x", pady=(3, 0))
         self.title_var.trace_add("write", lambda *_: self._notify_edit())
 
@@ -167,7 +254,18 @@ class NotesView(BaseView):
         self.editor.pack(side="left", fill="both", expand=True)
 
         self.editor.bind("<<Modified>>", self._on_mod)
-        self.editor.bind("<Tab>", lambda _e: (self.editor.insert("insert", "    "), "break")[1])
+        self.editor.bind("<Return>", self._on_enter)
+        self.editor.bind("<space>", self._on_space)
+        self.editor.bind("<BackSpace>", self._on_backspace)
+        self.editor.bind("<Tab>", self._on_tab)
+        self.editor.bind("<Shift-Tab>", self._on_shift_tab)
+        self.editor.bind("<ISO_Left_Tab>", self._on_shift_tab)
+        self.editor.bind("<ButtonRelease-1>", lambda _e: self._sync_indicators())
+        self.editor.bind("<KeyRelease>", lambda _e: self._sync_indicators())
+        self.editor.bind("<Control-Shift-L>", lambda _e: (self.set_alignment("left"), "break")[1])
+        self.editor.bind("<Control-Shift-E>", lambda _e: (self.set_alignment("center"), "break")[1])
+        self.editor.bind("<Control-Shift-R>", lambda _e: (self.set_alignment("right"), "break")[1])
+        self.editor.bind("<Control-Shift-J>", lambda _e: (self.set_alignment("justify"), "break")[1])
         self.title_entry.bind("<Return>", lambda _e: (self.editor.focus_set(), "break")[1])
 
     def _notify_edit(self) -> None:
@@ -181,76 +279,349 @@ class NotesView(BaseView):
                 self._schedule_hl()
                 self._on_change()
 
-    def _insert_prefix(self, prefix: str) -> None:
-        self.editor.insert("insert linestart", prefix)
+    def _target_range(self) -> tuple[str, str]:
+        try:
+            return self.editor.index("sel.first linestart"), self.editor.index("sel.last lineend")
+        except tk.TclError:
+            return self.editor.index("insert linestart"), self.editor.index("insert lineend")
+
+    # ── Gaya WYSIWYG: Bab, Sub-Bab, Sub 2, Normal, Quote, Code ───────────
+    def set_block_style(self, style: str) -> None:
+        if style not in self._STYLES:
+            return
+        start, end = self._target_range()
+        for k in ("h1", "h2", "h3", "quote"):
+            self.editor.tag_remove(f"st_{k}", start, f"{end}+1c")
+        if style != "normal":
+            self.editor.tag_add(f"st_{style}", start, f"{end}+1c")
+        self._cur_style = style
+        if self._theme:
+            _style_toggles(self.style_btns, self._cur_style, self._theme)
+        self._on_change()
+        names = {"h1": "BAB", "h2": "SUB-BAB", "h3": "SUB-SUB-BAB", "normal": "TEKS NORMAL", "quote": "KUTIPAN"}
+        self._on_toast(f"FORMAT // {names[style]}")
         self.editor.focus_set()
+
+    def toggle_inline_code(self) -> None:
+        try:
+            s, e = self.editor.index("sel.first"), self.editor.index("sel.last")
+        except tk.TclError:
+            self._on_toast("BLOK TEKS DULU UNTUK FORMAT CODE")
+            self.editor.focus_set()
+            return
+        if "st_code" in self.editor.tag_names(s):
+            self.editor.tag_remove("st_code", s, e)
+        else:
+            self.editor.tag_add("st_code", s, e)
+        self._on_change()
+        self.editor.focus_set()
+
+    def set_alignment(self, mode: str) -> None:
+        if mode not in self._ALIGNS:
+            return
+        start, end = self._target_range()
+        for k in self._ALIGNS:
+            self.editor.tag_remove(f"align_{k}", start, f"{end}+1c")
+        if mode != "left":
+            self.editor.tag_add(f"align_{mode}", start, f"{end}+1c")
+        self._cur_align = mode
+        if self._theme:
+            _style_toggles(self.align_btns, self._cur_align, self._theme)
+        self._on_change()
+        labels = {"left": "RATA KIRI", "center": "RATA TENGAH", "right": "RATA KANAN", "justify": "RATA KANAN-KIRI"}
+        self._on_toast(f"ALIGN // {labels[mode]}")
+        self.editor.focus_set()
+
+    def _sync_indicators(self) -> None:
+        tags = set(self.editor.tag_names("insert linestart"))
+        st = next((k for k in ("h1", "h2", "h3", "quote") if f"st_{k}" in tags), "normal")
+        al = next((k for k in ("center", "right", "justify") if f"align_{k}" in tags), "left")
+        if st != self._cur_style:
+            self._cur_style = st
+            if self._theme:
+                _style_toggles(self.style_btns, self._cur_style, self._theme)
+        if al != self._cur_align:
+            self._cur_align = al
+            if self._theme:
+                _style_toggles(self.align_btns, self._cur_align, self._theme)
+
+    # ── Penomoran Multilevel (1. / 1.1. / 1.1.1.) & Bullet ala MS Word ───
+    def _find_prev_num(self, line_no: int, max_indent: int | None = None) -> tuple[str, str] | None:
+        for ln in range(line_no - 1, 0, -1):
+            m = self._RE_NUM.match(self.editor.get(f"{ln}.0", f"{ln}.end"))
+            if m and (max_indent is None or len(m.group(1)) <= max_indent):
+                return m.group(1), m.group(2)
+        return None
+
+    @staticmethod
+    def _bump_num(num_str: str) -> str:
+        parts = num_str.split(".")
+        parts[-1] = str(int(parts[-1]) + 1)
+        return ".".join(parts)
+
+    def toggle_numbered_list(self) -> None:
+        ls, le = self.editor.index("insert linestart"), self.editor.index("insert lineend")
+        line = self.editor.get(ls, le)
+        m = self._RE_LIST.match(line)
+        if m and m.group(2).endswith("."):
+            self.editor.delete(ls, le)
+            self.editor.insert(ls, m.group(3))
+        else:
+            prev = self._find_prev_num(int(ls.split(".")[0]))
+            indent, nxt = (prev[0] or "    ", self._bump_num(prev[1])) if prev else ("    ", "1")
+            body = m.group(3) if m else line.lstrip()
+            self.editor.delete(ls, le)
+            self.editor.insert(ls, f"{indent}{nxt}. {body}")
+        self._schedule_hl()
+        self.editor.focus_set()
+
+    def toggle_bullet_list(self) -> None:
+        ls, le = self.editor.index("insert linestart"), self.editor.index("insert lineend")
+        line = self.editor.get(ls, le)
+        m = self._RE_LIST.match(line)
+        if m and m.group(2) in ("•", "◦"):
+            self.editor.delete(ls, le)
+            self.editor.insert(ls, m.group(3))
+        else:
+            body = m.group(3) if m else line.lstrip()
+            self.editor.delete(ls, le)
+            self.editor.insert(ls, f"    • {body}")
+        self._schedule_hl()
+        self.editor.focus_set()
+
+    def _on_space(self, _e: tk.Event) -> str | None:
+        ls = self.editor.index("insert linestart")
+        before = self.editor.get(ls, "insert")
+        if re.fullmatch(r"\d+(?:\.\d+)*\.", before):
+            depth = before.count(".")
+            indent = "    " * min(depth, 3)
+            self.editor.delete(ls, "insert")
+            self.editor.insert(ls, f"{indent}{before} ")
+            self._schedule_hl()
+            return "break"
+        if before in ("-", "*"):
+            self.editor.delete(ls, "insert")
+            self.editor.insert(ls, "    • ")
+            self._schedule_hl()
+            return "break"
+        return None
+
+    def _on_enter(self, _e: tk.Event) -> str | None:
+        ls = self.editor.index("insert linestart")
+        before = self.editor.get(ls, "insert")
+        full = self.editor.get(ls, "insert lineend")
+        # Enter pada baris Bab/Sub-Bab otomatis mulai baris baru sebagai Teks Normal
+        if any(f"st_{k}" in self.editor.tag_names(ls) for k in ("h1", "h2", "h3")):
+            self.editor.insert("insert", "\n")
+            new_ls = self.editor.index("insert linestart")
+            for k in ("h1", "h2", "h3"):
+                self.editor.tag_remove(f"st_{k}", new_ls, f"{new_ls} lineend+1c")
+            self._sync_indicators()
+            return "break"
+        nm = self._RE_NUM.match(full)
+        if nm:
+            indent, num_s, body = nm.groups()
+            if not body.strip() and before.strip() == f"{num_s}.":
+                self.editor.delete(ls, "insert lineend")
+                self._schedule_hl()
+                return "break"
+            self.editor.insert("insert", f"\n{indent}{self._bump_num(num_s)}. ")
+            self.editor.see("insert")
+            self._schedule_hl()
+            return "break"
+        bm = self._RE_BUL.match(full)
+        if bm:
+            indent, bullet, body = bm.groups()
+            if not body.strip() and before.strip() == bullet:
+                self.editor.delete(ls, "insert lineend")
+                self._schedule_hl()
+                return "break"
+            self.editor.insert("insert", f"\n{indent}{bullet} ")
+            self.editor.see("insert")
+            self._schedule_hl()
+            return "break"
+        return None
+
+    def _on_tab(self, _e: tk.Event) -> str:
+        """Tab pada nomor -> naik jadi sub-bab (1. -> 1.1. -> 1.1.1.), pada bullet -> sub-bullet."""
+        ls, le = self.editor.index("insert linestart"), self.editor.index("insert lineend")
+        line = self.editor.get(ls, le)
+        nm = self._RE_NUM.match(line)
+        if nm:
+            indent, num_s, body = nm.groups()
+            ln_no = int(ls.split(".")[0])
+            parent = self._find_prev_num(ln_no, max_indent=len(indent))
+            base = parent[1] if parent else num_s
+            new_indent = indent + "    "
+            same_sub = self._find_prev_num(ln_no, max_indent=len(new_indent))
+            if same_sub and len(same_sub[0]) == len(new_indent) and same_sub[1].startswith(f"{base}."):
+                sub_num = self._bump_num(same_sub[1])
+            else:
+                sub_num = f"{base}.1"
+            self.editor.delete(ls, le)
+            self.editor.insert(ls, f"{new_indent}{sub_num}. {body}")
+            self._schedule_hl()
+            return "break"
+        bm = self._RE_BUL.match(line)
+        if bm:
+            indent, _b, body = bm.groups()
+            new_indent = indent + "    "
+            self.editor.delete(ls, le)
+            self.editor.insert(ls, f"{new_indent}{'◦' if len(new_indent) >= 8 else '•'} {body}")
+            self._schedule_hl()
+            return "break"
+        self.editor.insert("insert", "    ")
+        return "break"
+
+    def _on_shift_tab(self, _e: tk.Event) -> str:
+        """Shift+Tab menurunkan level sub-bab (1.1. -> 2.) atau sub-bullet."""
+        ls, le = self.editor.index("insert linestart"), self.editor.index("insert lineend")
+        line = self.editor.get(ls, le)
+        nm = self._RE_NUM.match(line)
+        if nm and len(nm.group(1)) >= 8:
+            new_indent = nm.group(1)[4:]
+            parent = self._find_prev_num(int(ls.split(".")[0]), max_indent=len(new_indent))
+            nxt = self._bump_num(parent[1]) if parent else "1"
+            self.editor.delete(ls, le)
+            self.editor.insert(ls, f"{new_indent}{nxt}. {nm.group(3)}")
+            self._schedule_hl()
+            return "break"
+        if line.startswith("        "):
+            self.editor.delete(ls, f"{ls}+4c")
+            if self.editor.get(ls, le).startswith("    ◦ "):
+                self.editor.delete(f"{ls}+4c", f"{ls}+5c")
+                self.editor.insert(f"{ls}+4c", "•")
+            self._schedule_hl()
+        elif line.startswith("    "):
+            self.editor.delete(ls, f"{ls}+4c")
+            self._schedule_hl()
+        return "break"
+
+    def _on_backspace(self, _e: tk.Event) -> str | None:
+        ls = self.editor.index("insert linestart")
+        if self._RE_PREFIX.fullmatch(self.editor.get(ls, "insert")):
+            self.editor.delete(ls, "insert")
+            self._schedule_hl()
+            return "break"
+        return None
 
     def _insert_text(self, text: str) -> None:
         self.editor.insert("insert", text)
         self.editor.focus_set()
 
-    def _wrap_code(self) -> None:
-        try:
-            s, e = self.editor.index("sel.first"), self.editor.index("sel.last")
-            sel = self.editor.get(s, e)
-            self.editor.delete(s, e)
-            self.editor.insert(s, f"`{sel}`")
-        except tk.TclError:
-            self.editor.insert("insert", "`code`")
-        self.editor.focus_set()
-
     def _schedule_hl(self) -> None:
         if self._hl_job:
             self.after_cancel(self._hl_job)
-        self._hl_job = self.after(90, self._highlight)
+        self._hl_job = self.after(70, self._highlight)
 
     def _highlight(self) -> None:
         self._hl_job = None
-        for tag in ("n_h1", "n_h2", "n_quote", "n_div", "n_code"):
+        for tag in ("n_div", "n_marker", "n_hang1", "n_hang2", "n_hang3"):
             self.editor.tag_remove(tag, "1.0", "end")
         txt = self.editor.get("1.0", "end-1c")
-        for rx, tag in (
-            (self._RE_H1, "n_h1"),
-            (self._RE_H2, "n_h2"),
-            (self._RE_QUOTE, "n_quote"),
-            (self._RE_DIV, "n_div"),
-            (self._RE_CODE, "n_code"),
-        ):
-            for m in rx.finditer(txt):
-                self.editor.tag_add(tag, f"1.0+{m.start()}c", f"1.0+{m.end()}c")
+        if not txt:
+            return
+        for m in self._RE_DIV.finditer(txt):
+            self.editor.tag_add("n_div", f"1.0+{m.start()}c", f"1.0+{m.end()}c")
+        for m in self._RE_LIST.finditer(txt):
+            ls, le = f"1.0+{m.start()}c", f"1.0+{m.end()}c"
+            self.editor.tag_add("n_marker", f"1.0+{m.start(2)}c", f"1.0+{m.end(2)}c")
+            sp = len(m.group(1))
+            hang = "n_hang3" if sp >= 12 else ("n_hang2" if sp >= 8 else "n_hang1")
+            self.editor.tag_add(hang, ls, le)
+
+    # ── Persistensi Bersih (Tanpa # Markdown) ────────────────────────────
+    def get_meta(self) -> dict:
+        styles: dict[str, str] = {}
+        aligns: dict[str, str] = {}
+        total = int(self.editor.index("end-1c").split(".")[0])
+        for ln in range(1, total + 1):
+            tags = set(self.editor.tag_names(f"{ln}.0"))
+            for k in ("h1", "h2", "h3", "quote"):
+                if f"st_{k}" in tags:
+                    styles[str(ln)] = k
+                    break
+            for k in ("center", "right", "justify"):
+                if f"align_{k}" in tags:
+                    aligns[str(ln)] = k[0]
+                    break
+        code_spans: list[list[str]] = []
+        ranges = self.editor.tag_ranges("st_code")
+        for i in range(0, len(ranges), 2):
+            code_spans.append([str(ranges[i]), str(ranges[i + 1])])
+        return {"t": self.title_var.get().strip(), "s": styles, "a": aligns, "c": code_spans}
+
+    def set_meta(self, meta: dict) -> None:
+        self._loading = True
+        if meta.get("t"):
+            self.title_var.set(str(meta["t"]))
+        for k in ("h1", "h2", "h3", "quote", "code"):
+            self.editor.tag_remove(f"st_{k}", "1.0", "end")
+        for k in self._ALIGNS:
+            self.editor.tag_remove(f"align_{k}", "1.0", "end")
+        for ln_s, st in (meta.get("s") or {}).items():
+            if str(ln_s).isdigit() and st in ("h1", "h2", "h3", "quote"):
+                self.editor.tag_add(f"st_{st}", f"{ln_s}.0", f"{ln_s}.end+1c")
+        amap = {"c": "center", "r": "right", "j": "justify", "center": "center", "right": "right", "justify": "justify"}
+        for ln_s, code in (meta.get("a") or {}).items():
+            mode = amap.get(str(code))
+            if str(ln_s).isdigit() and mode:
+                self.editor.tag_add(f"align_{mode}", f"{ln_s}.0", f"{ln_s}.end+1c")
+        for pair in meta.get("c") or []:
+            if isinstance(pair, list) and len(pair) == 2:
+                self.editor.tag_add("st_code", pair[0], pair[1])
+        self._loading = False
+        self._sync_indicators()
 
     def load_text(self, text: str) -> None:
         self._loading = True
-        lines = text.splitlines()
-        title, body = "", text
-        if lines and lines[0].startswith("# "):
-            title = lines[0][2:].strip()
-            rest = lines[1:]
-            if rest and not rest[0].strip():
-                rest = rest[1:]
-            body = "\n".join(rest)
+        # Konversi otomatis bila membuka file .md lama yang masih memakai # / ## / ###
+        title, out_lines, legacy_styles = "", [], {}
+        raw_lines = text.splitlines()
+        start_idx = 0
+        if raw_lines and raw_lines[0].startswith("# "):
+            title = raw_lines[0][2:].strip()
+            start_idx = 2 if (len(raw_lines) > 1 and not raw_lines[1].strip()) else 1
+        for raw in raw_lines[start_idx:]:
+            ln_no = len(out_lines) + 1
+            if raw.startswith("### "):
+                out_lines.append(raw[4:])
+                legacy_styles[str(ln_no)] = "h3"
+            elif raw.startswith("## "):
+                out_lines.append(raw[3:])
+                legacy_styles[str(ln_no)] = "h2"
+            elif raw.startswith("# "):
+                out_lines.append(raw[2:])
+                legacy_styles[str(ln_no)] = "h1"
+            elif raw.startswith("> "):
+                out_lines.append(raw[2:])
+                legacy_styles[str(ln_no)] = "quote"
+            else:
+                out_lines.append(raw)
         self.title_var.set(title)
         self.editor.delete("1.0", "end")
-        self.editor.insert("1.0", body)
+        self.editor.insert("1.0", "\n".join(out_lines))
+        for k in ("h1", "h2", "h3", "quote", "code"):
+            self.editor.tag_remove(f"st_{k}", "1.0", "end")
+        for k in self._ALIGNS:
+            self.editor.tag_remove(f"align_{k}", "1.0", "end")
+        for ln_s, st in legacy_styles.items():
+            self.editor.tag_add(f"st_{st}", f"{ln_s}.0", f"{ln_s}.end+1c")
         self.editor.edit_reset()
         self.editor.edit_modified(False)
         self._loading = False
         self._highlight()
+        self._sync_indicators()
 
     def dump_text(self) -> str:
-        title = self.title_var.get().strip()
-        body = self.editor.get("1.0", "end-1c")
-        if title and body:
-            return f"# {title}\n\n{body}"
-        if title:
-            return f"# {title}"
-        return body
+        return self.editor.get("1.0", "end-1c")
 
     def apply_theme(self, t: Theme, font_size: int) -> None:
         self._theme, self._font_size = t, font_size
         self.configure(bg=t.surface)
         self.fmt_bar.configure(bg=t.surface_alt)
-        self.fmt_tag.configure(bg=t.surface_alt, fg=t.muted)
+        self.fmt_sep.configure(bg=t.border)
+        self.align_lbl.configure(bg=t.surface_alt, fg=t.muted)
         self.div1.configure(bg=t.border)
         self.div2.configure(bg=t.border)
         self.title_box.configure(bg=t.surface)
@@ -260,61 +631,51 @@ class NotesView(BaseView):
         self.title_hint.configure(bg=t.surface, fg=t.muted)
         self.body_wrap.configure(bg=t.surface)
         self.editor.configure(
-            bg=t.surface,
-            fg=t.ink,
-            insertbackground=t.accent,
-            selectbackground=t.select_bg,
-            selectforeground=t.select_fg,
+            bg=t.surface, fg=t.ink, insertbackground=t.accent,
+            selectbackground=t.select_bg, selectforeground=t.select_fg,
             font=("Segoe UI", font_size),
         )
         self.scroll.apply_style(track=t.surface, thumb=t.border)
-        for b in self.fmt_btns:
+        for b in self.tool_btns:
             b.apply_style(
                 bg=t.surface, hover_bg=t.accent_dim, fg=t.ink, border=t.border, accent=t.accent, accent_fg=t.accent_fg
             )
-        self.editor.tag_configure("n_h1", foreground=t.accent, font=("Segoe UI", font_size + 3, "bold"))
-        self.editor.tag_configure("n_h2", foreground=t.string_fg, font=("Segoe UI", font_size + 1, "bold"))
-        self.editor.tag_configure("n_quote", foreground=t.string_fg)
+        _style_toggles(self.style_btns, self._cur_style, t)
+        _style_toggles(self.align_btns, self._cur_align, t)
+
+        # Tag WYSIWYG murni (Bab, Sub-Bab, Sub 2, Quote, Code, Hanging Indent, Align)
+        self.editor.tag_configure("st_h1", foreground=t.accent, font=("Segoe UI", font_size + 5, "bold"), spacing1=10, spacing3=4)
+        self.editor.tag_configure("st_h2", foreground=t.string_fg, font=("Segoe UI", font_size + 2, "bold"), lmargin1=8, lmargin2=8, spacing1=8, spacing3=3)
+        self.editor.tag_configure("st_h3", foreground=t.ink, font=("Segoe UI", font_size + 1, "bold"), lmargin1=18, lmargin2=18, spacing1=5, spacing3=2)
+        self.editor.tag_configure("st_quote", foreground=t.string_fg, lmargin1=24, lmargin2=24)
+        self.editor.tag_configure("st_code", foreground=t.accent, background=t.surface_alt, font=("Cascadia Mono", max(9, font_size - 1)))
         self.editor.tag_configure("n_div", foreground=t.muted)
-        self.editor.tag_configure("n_code", foreground=t.accent, background=t.surface_alt, font=("Cascadia Mono", max(9, font_size - 1)))
+        self.editor.tag_configure("n_marker", foreground=t.accent, font=("Cascadia Mono", font_size, "bold"))
+        self.editor.tag_configure("n_hang1", lmargin1=6, lmargin2=34)
+        self.editor.tag_configure("n_hang2", lmargin1=14, lmargin2=58)
+        self.editor.tag_configure("n_hang3", lmargin1=22, lmargin2=82)
+        self.editor.tag_configure("align_left", justify="left")
+        self.editor.tag_configure("align_center", justify="center")
+        self.editor.tag_configure("align_right", justify="right")
+        self.editor.tag_configure("align_justify", justify="left", lmargin1=28, lmargin2=28, rmargin=28)
         self.editor.tag_configure("match", background=t.match_bg, foreground=t.accent_fg)
 
     def get_telemetry(self) -> tuple[str, str]:
-        txt = self.dump_text()
+        txt = self.editor.get("1.0", "end-1c")
         ln, col = self.editor.index("insert").split(".")
-        return (f"LN {int(ln):02d} : COL {int(col)+1:02d}   |   {len(txt.split())} WORDS   |   {len(txt)} CHARS", "DOC MODE")
+        return (f"LN {int(ln):02d} : COL {int(col)+1:02d}   |   {len(txt.split())} WORDS   |   {len(txt)} CHARS", self._cur_style.upper())
 
     def focus_main(self) -> None:
         (self.title_entry if not self.title_var.get() else self.editor).focus_set()
 
     def search(self, query: str) -> int:
-        self.editor.tag_remove("match", "1.0", "end")
-        if not query:
-            return 0
-        count, pos = 0, "1.0"
-        first = None
-        while pos := self.editor.search(query, pos, "end", nocase=True):
-            first = first or pos
-            end = f"{pos}+{len(query)}c"
-            self.editor.tag_add("match", pos, end)
-            pos = end
-            count += 1
-        if first:
-            self.editor.see(first)
-        return count
+        return _text_search(self.editor, query)
 
     def replace_all(self, query: str, rep: str) -> int:
-        if not query:
-            return 0
-        count, pos = 0, "1.0"
-        while pos := self.editor.search(query, pos, "end", nocase=True):
-            end = f"{pos}+{len(query)}c"
-            self.editor.delete(pos, end)
-            self.editor.insert(pos, rep)
-            pos = f"{pos}+{len(rep)}c"
-            count += 1
-        self._highlight()
-        return count
+        n = _text_replace_all(self.editor, query, rep)
+        if n:
+            self._highlight()
+        return n
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -329,17 +690,14 @@ class ListView(BaseView):
         self.filter_mode = "ALL"
         self.query = ""
         self.prio_idx = 0
+        self._task_labels: list[tk.Label] = []
 
-        # Panel progres energi & filter
         self.top_bar = tk.Frame(self, padx=18, pady=12)
         self.top_bar.pack(fill="x")
-
         self.prog_lbl = tk.Label(self.top_bar, text="DIRECTIVES // 0/0", font=("Cascadia Mono", 9, "bold"))
         self.prog_lbl.pack(side="left")
-
         self.prog_cells = tk.Label(self.top_bar, text="[□□□□□□□□□□]  0%", font=("Cascadia Mono", 9, "bold"))
         self.prog_cells.pack(side="left", padx=(14, 0))
-
         self.btn_clear = HudButton(self.top_bar, "CLEAR DONE", self._clear_done, padx=8, pady=2)
         self.btn_clear.pack(side="right")
 
@@ -352,17 +710,12 @@ class ListView(BaseView):
         self.div1 = tk.Frame(self, height=1)
         self.div1.pack(fill="x")
 
-        # Bar input cepat untuk tambah tugas baru
         self.add_bar = tk.Frame(self, padx=18, pady=10)
         self.add_bar.pack(fill="x")
-
         self.new_var = tk.StringVar()
-        self.new_entry = tk.Entry(
-            self.add_bar, textvariable=self.new_var, font=("Segoe UI", 11), bd=0, highlightthickness=1
-        )
+        self.new_entry = tk.Entry(self.add_bar, textvariable=self.new_var, bd=0, highlightthickness=1)
         self.new_entry.pack(side="left", fill="x", expand=True, ipady=5, padx=(0, 8))
         self.new_entry.bind("<Return>", lambda _e: self._add_item())
-
         self.btn_prio = HudButton(self.add_bar, "PRIO: MED", self._cycle_prio, padx=9, pady=5)
         self.btn_prio.pack(side="left", padx=(0, 6))
         self.btn_add = HudButton(self.add_bar, "+ ADD TASK", self._add_item, padx=11, pady=5, primary=True)
@@ -371,15 +724,12 @@ class ListView(BaseView):
         self.div2 = tk.Frame(self, height=1)
         self.div2.pack(fill="x")
 
-        # Daftar kartu tugas yang dapat di-scroll
-        self._task_labels: list[tk.Label] = []
         self.scroll = ScrollFrame(self)
         self.scroll.pack(fill="both", expand=True, padx=14, pady=8)
         self.scroll.canvas.bind("<Configure>", self._sync_wrap, add="+")
 
     def _sync_wrap(self, e: tk.Event | None = None) -> None:
-        w = e.width if e else self.scroll.canvas.winfo_width()
-        wrap = max(160, w - 210)
+        wrap = max(160, (e.width if e else self.scroll.canvas.winfo_width()) - 210)
         for lbl in self._task_labels:
             if lbl.winfo_exists():
                 lbl.configure(wraplength=wrap)
@@ -390,7 +740,8 @@ class ListView(BaseView):
 
     def _set_filter(self, mode: str) -> None:
         self.filter_mode = mode
-        self._style_filters()
+        if self._theme:
+            _style_toggles(self.filter_btns, self.filter_mode, self._theme)
         self._render()
 
     def _add_item(self) -> None:
@@ -422,11 +773,10 @@ class ListView(BaseView):
     def _clear_done(self) -> None:
         before = len(self.items)
         self.items = [it for it in self.items if not it["done"]]
-        removed = before - len(self.items)
-        if removed:
+        if before != len(self.items):
             self._render()
             self._on_change()
-            self._on_toast(f"CLEARED {removed} DONE")
+            self._on_toast(f"CLEARED {before - len(self.items)} DONE")
 
     def _render(self) -> None:
         for w in self.scroll.inner.winfo_children():
@@ -444,106 +794,42 @@ class ListView(BaseView):
         self.prog_cells.configure(text=f"[{'■' * filled}{'□' * (10 - filled)}]  {pct}%")
 
         visible = [
-            (i, it)
-            for i, it in enumerate(self.items)
+            (i, it) for i, it in enumerate(self.items)
             if (self.filter_mode == "ALL" or (self.filter_mode == "DONE" and it["done"]) or (self.filter_mode == "ACTIVE" and not it["done"]))
             and (not self.query or self.query in str(it["text"]).lower())
         ]
-
         if not visible:
-            empty_msg = "Belum ada tugas. Ketik di kolom atas lalu tekan Enter." if not total else "Tidak ada tugas pada filter ini."
-            tk.Label(
-                self.scroll.inner, text=empty_msg, font=("Cascadia Mono", 9),
-                bg=t.surface, fg=t.muted, pady=28,
-            ).pack(fill="x")
+            msg = "Belum ada tugas. Ketik di kolom atas lalu tekan Enter." if not total else "Tidak ada tugas pada filter ini."
+            tk.Label(self.scroll.inner, text=msg, font=("Cascadia Mono", 9), bg=t.surface, fg=t.muted, pady=28).pack(fill="x")
             return
 
+        wrap = max(160, self.scroll.canvas.winfo_width() - 210)
         for idx, it in visible:
             is_done = bool(it["done"])
             prio = str(it["prio"])
-            prio_col = t.danger if prio == "HIGH" else (t.warn if prio == "MED" else t.muted)
-
-            row = tk.Frame(
-                self.scroll.inner,
-                bg=t.surface_alt,
-                padx=12,
-                pady=8,
-                highlightthickness=1,
-                highlightbackground=t.border,
-            )
+            pcol = t.danger if prio == "HIGH" else (t.warn if prio == "MED" else t.muted)
+            row = tk.Frame(self.scroll.inner, bg=t.surface_alt, padx=12, pady=8, highlightthickness=1, highlightbackground=t.border)
             row.pack(fill="x", padx=4, pady=4)
 
-            chk = tk.Label(
-                row,
-                text="[■]" if is_done else "[ ]",
-                font=("Cascadia Mono", 10, "bold"),
-                bg=t.surface_alt,
-                fg=t.ok if is_done else t.accent,
-                cursor="hand2",
-                padx=4,
-            )
+            chk = tk.Label(row, text="[■]" if is_done else "[ ]", font=("Cascadia Mono", 10, "bold"), bg=t.surface_alt, fg=t.ok if is_done else t.accent, cursor="hand2", padx=4)
             chk.pack(side="left")
             chk.bind("<Button-1>", lambda _e, i=idx: self._toggle(i))
 
-            badge = tk.Label(
-                row,
-                text=prio,
-                font=("Cascadia Mono", 8, "bold"),
-                bg=t.surface,
-                fg=prio_col,
-                padx=6,
-                pady=1,
-                highlightthickness=1,
-                highlightbackground=prio_col,
-            )
-            badge.pack(side="left", padx=(6, 10))
+            tk.Label(row, text=prio, font=("Cascadia Mono", 8, "bold"), bg=t.surface, fg=pcol, padx=6, pady=1, highlightthickness=1, highlightbackground=pcol).pack(side="left", padx=(6, 10))
 
-            # Pack tombol kanan lebih dulu agar tidak pernah terpotong teks panjang
-            del_btn = tk.Label(
-                row, text="✕", font=("Cascadia Mono", 9, "bold"),
-                bg=t.surface_alt, fg=t.muted, padx=6, cursor="hand2",
-            )
-            del_btn.pack(side="right")
-            del_btn.bind("<Button-1>", lambda _e, i=idx: self._delete(i))
+            del_b = tk.Label(row, text="✕", font=("Cascadia Mono", 9, "bold"), bg=t.surface_alt, fg=t.muted, padx=6, cursor="hand2")
+            del_b.pack(side="right")
+            del_b.bind("<Button-1>", lambda _e, i=idx: self._delete(i))
 
-            up_btn = tk.Label(
-                row, text="↑", font=("Cascadia Mono", 9, "bold"),
-                bg=t.surface_alt, fg=t.muted, padx=5, cursor="hand2",
-            )
-            up_btn.pack(side="right")
-            up_btn.bind("<Button-1>", lambda _e, i=idx: self._move_up(i))
+            up_b = tk.Label(row, text="↑", font=("Cascadia Mono", 9, "bold"), bg=t.surface_alt, fg=t.muted, padx=5, cursor="hand2")
+            up_b.pack(side="right")
+            up_b.bind("<Button-1>", lambda _e, i=idx: self._move_up(i))
 
-            wrap = max(160, self.scroll.canvas.winfo_width() - 210)
-            font_spec = ("Segoe UI", self._font_size, "overstrike") if is_done else ("Segoe UI", self._font_size)
-            lbl = tk.Label(
-                row,
-                text=str(it["text"]),
-                font=font_spec,
-                bg=t.surface_alt,
-                fg=t.muted if is_done else t.ink,
-                anchor="w",
-                justify="left",
-                wraplength=wrap,
-                cursor="hand2",
-            )
+            fspec = ("Segoe UI", self._font_size, "overstrike") if is_done else ("Segoe UI", self._font_size)
+            lbl = tk.Label(row, text=str(it["text"]), font=fspec, bg=t.surface_alt, fg=t.muted if is_done else t.ink, anchor="w", justify="left", wraplength=wrap, cursor="hand2")
             lbl.pack(side="left", fill="x", expand=True)
             lbl.bind("<Button-1>", lambda _e, i=idx: self._toggle(i))
             self._task_labels.append(lbl)
-
-    def _style_filters(self) -> None:
-        t = self._theme
-        if not t:
-            return
-        for key, b in self.filter_btns.items():
-            active = key == self.filter_mode
-            b.apply_style(
-                bg=t.accent_dim if active else t.surface,
-                hover_bg=t.accent_dim,
-                fg=t.accent if active else t.muted,
-                border=t.accent if active else t.border,
-                accent=t.accent,
-                accent_fg=t.accent_fg,
-            )
 
     def load_text(self, text: str) -> None:
         self.items.clear()
@@ -551,21 +837,15 @@ class ListView(BaseView):
             s = raw.strip()
             if not s or s.startswith("#"):
                 continue
-            m = re.match(r"^(?:-\s*)?\[([ xX])\]\s*(?:\[(HIGH|MED|LOW)\]\s*)?(.*)$", s)
-            if m:
-                state, prio, body = m.groups()
-                if body.strip():
-                    self.items.append({"done": state.lower() == "x", "prio": prio or "MED", "text": body.strip()})
-            else:
-                clean = re.sub(r"^[-*]\s+", "", s)
-                self.items.append({"done": False, "prio": "MED", "text": clean})
+            m = _RE_LIST_ITEM.match(s)
+            if m and m.group(3).strip():
+                self.items.append({"done": m.group(1).lower() == "x", "prio": m.group(2) or "MED", "text": m.group(3).strip()})
+            elif not m:
+                self.items.append({"done": False, "prio": "MED", "text": _RE_BULLET_STRIP.sub("", s)})
         self._render()
 
     def dump_text(self) -> str:
-        return "\n".join(
-            f"- [{'x' if it['done'] else ' '}] [{it['prio']}] {it['text']}"
-            for it in self.items
-        )
+        return "\n".join(f"- [{'x' if it['done'] else ' '}] [{it['prio']}] {it['text']}" for it in self.items)
 
     def apply_theme(self, t: Theme, font_size: int) -> None:
         self._theme, self._font_size = t, font_size
@@ -584,7 +864,7 @@ class ListView(BaseView):
         self.btn_prio.apply_style(**kw)
         self.btn_add.apply_style(**kw)
         self.btn_clear.apply_style(bg=t.surface, hover_bg=t.accent_dim, fg=t.danger, border=t.border, accent=t.danger, accent_fg=t.accent_fg)
-        self._style_filters()
+        _style_toggles(self.filter_btns, self.filter_mode, t)
         self.scroll.apply_style(bg=t.surface, thumb=t.border)
         self._render()
 
@@ -599,9 +879,7 @@ class ListView(BaseView):
     def search(self, query: str) -> int:
         self.query = query.strip().lower()
         self._render()
-        if not self.query:
-            return 0
-        return sum(1 for it in self.items if self.query in str(it["text"]).lower())
+        return sum(1 for it in self.items if self.query in str(it["text"]).lower()) if self.query else 0
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -629,17 +907,14 @@ class BoardView(BaseView):
 
             panel = tk.Frame(self.grid_frame, highlightthickness=1)
             panel.grid(row=0, column=idx, sticky="nsew", padx=6)
-
             scan = tk.Frame(panel, height=3)
             scan.pack(fill="x")
-
             hdr = tk.Frame(panel, padx=10, pady=8)
             hdr.pack(fill="x")
             t_lbl = tk.Label(hdr, text=title, font=("Cascadia Mono", 9, "bold"))
             t_lbl.pack(side="left")
             c_lbl = tk.Label(hdr, text="0", font=("Cascadia Mono", 8, "bold"), padx=6, pady=1)
             c_lbl.pack(side="right")
-
             div = tk.Frame(panel, height=1)
             div.pack(fill="x")
 
@@ -681,11 +956,9 @@ class BoardView(BaseView):
 
     def _move_card(self, col_key: str, idx: int, delta: int) -> None:
         keys = [k for k, _ in self._COLS]
-        pos = keys.index(col_key)
-        target = pos + delta
+        target = keys.index(col_key) + delta
         if 0 <= target < len(keys):
-            card = self.columns[col_key].pop(idx)
-            self.columns[keys[target]].append(card)
+            self.columns[keys[target]].append(self.columns[col_key].pop(idx))
             self._render()
             self._on_change()
 
@@ -708,45 +981,32 @@ class BoardView(BaseView):
 
             cards = self.columns[col_key]
             ui["count"].configure(text=str(len(cards)))  # type: ignore[union-attr]
-
             shown = [(i, c) for i, c in enumerate(cards) if not self.query or self.query in c.lower()]
             if not shown:
-                tk.Label(
-                    sf.inner, text="— kosong —", font=("Cascadia Mono", 8),
-                    bg=t.surface, fg=t.muted, pady=18,
-                ).pack(fill="x")
+                tk.Label(sf.inner, text="— kosong —", font=("Cascadia Mono", 8), bg=t.surface, fg=t.muted, pady=18).pack(fill="x")
                 continue
 
             wrap = max(110, sf.canvas.winfo_width() - 34)
             for idx, text in shown:
-                card = tk.Frame(
-                    sf.inner, bg=t.surface_alt, padx=10, pady=8,
-                    highlightthickness=1, highlightbackground=t.border,
-                )
+                card = tk.Frame(sf.inner, bg=t.surface_alt, padx=10, pady=8, highlightthickness=1, highlightbackground=t.border)
                 card.pack(fill="x", padx=2, pady=4)
-
-                c_lbl = tk.Label(
-                    card, text=text, font=("Segoe UI", max(9, self._font_size - 1)),
-                    bg=t.surface_alt, fg=t.ink, anchor="w", justify="left", wraplength=wrap,
-                )
+                c_lbl = tk.Label(card, text=text, font=("Segoe UI", max(9, self._font_size - 1)), bg=t.surface_alt, fg=t.ink, anchor="w", justify="left", wraplength=wrap)
                 c_lbl.pack(fill="x")
                 ui["labels"].append(c_lbl)  # type: ignore[union-attr]
 
                 ctrl = tk.Frame(card, bg=t.surface_alt)
                 ctrl.pack(fill="x", pady=(6, 0))
-
                 if col_idx > 0:
-                    b_l = tk.Label(ctrl, text="< MOVE", font=("Cascadia Mono", 7, "bold"), bg=t.surface, fg=t.muted, padx=5, pady=1, cursor="hand2")
-                    b_l.pack(side="left", padx=(0, 4))
-                    b_l.bind("<Button-1>", lambda _e, k=col_key, i=idx: self._move_card(k, i, -1))
+                    bl = tk.Label(ctrl, text="< MOVE", font=("Cascadia Mono", 7, "bold"), bg=t.surface, fg=t.muted, padx=5, pady=1, cursor="hand2")
+                    bl.pack(side="left", padx=(0, 4))
+                    bl.bind("<Button-1>", lambda _e, k=col_key, i=idx: self._move_card(k, i, -1))
                 if col_idx < len(keys) - 1:
-                    b_r = tk.Label(ctrl, text="MOVE >", font=("Cascadia Mono", 7, "bold"), bg=t.surface, fg=t.accent, padx=5, pady=1, cursor="hand2")
-                    b_r.pack(side="left")
-                    b_r.bind("<Button-1>", lambda _e, k=col_key, i=idx: self._move_card(k, i, 1))
-
-                b_x = tk.Label(ctrl, text="✕", font=("Cascadia Mono", 8, "bold"), bg=t.surface_alt, fg=t.muted, padx=4, cursor="hand2")
-                b_x.pack(side="right")
-                b_x.bind("<Button-1>", lambda _e, k=col_key, i=idx: self._delete_card(k, i))
+                    br = tk.Label(ctrl, text="MOVE >", font=("Cascadia Mono", 7, "bold"), bg=t.surface, fg=t.accent, padx=5, pady=1, cursor="hand2")
+                    br.pack(side="left")
+                    br.bind("<Button-1>", lambda _e, k=col_key, i=idx: self._move_card(k, i, 1))
+                bx = tk.Label(ctrl, text="✕", font=("Cascadia Mono", 8, "bold"), bg=t.surface_alt, fg=t.muted, padx=4, cursor="hand2")
+                bx.pack(side="right")
+                bx.bind("<Button-1>", lambda _e, k=col_key, i=idx: self._delete_card(k, i))
 
     def load_text(self, text: str) -> None:
         self.columns = {k: [] for k, _ in self._COLS}
@@ -755,25 +1015,19 @@ class BoardView(BaseView):
             s = raw.strip()
             if not s:
                 continue
-            m = re.match(r"^##\s*(?:0\d\s*//\s*)?(BACKLOG|ACTIVE|DEPLOYED)\b", s, re.I)
+            m = _RE_BOARD_HDR.match(s)
             if m:
                 cur = m.group(1).upper()
-                continue
-            if s.startswith("#"):
-                continue
-            clean = re.sub(r"^(?:-\s*)?(?:\[[ xX]\]\s*)?", "", s).strip()
-            if clean:
-                self.columns[cur].append(clean)
+            elif not s.startswith("#"):
+                clean = _RE_BOARD_STRIP.sub("", s).strip()
+                if clean:
+                    self.columns[cur].append(clean)
         self._render()
 
     def dump_text(self) -> str:
         if not any(self.columns.values()):
             return ""
-        blocks = []
-        for k, _ in self._COLS:
-            lines = [f"## {k}"] + [f"- {c}" for c in self.columns[k]]
-            blocks.append("\n".join(lines))
-        return "\n\n".join(blocks)
+        return "\n\n".join("\n".join([f"## {k}"] + [f"- {c}" for c in self.columns[k]]) for k, _ in self._COLS)
 
     def apply_theme(self, t: Theme, font_size: int) -> None:
         self._theme, self._font_size = t, font_size
@@ -803,9 +1057,7 @@ class BoardView(BaseView):
     def search(self, query: str) -> int:
         self.query = query.strip().lower()
         self._render()
-        if not self.query:
-            return 0
-        return sum(1 for cards in self.columns.values() for c in cards if self.query in c.lower())
+        return sum(1 for cs in self.columns.values() for c in cs if self.query in c.lower()) if self.query else 0
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -819,14 +1071,12 @@ class LogView(BaseView):
         self.entries: list[dict[str, str]] = []
         self.active_tag = "INFO"
         self.query = ""
+        self._body_labels: list[tk.Label] = []
 
-        # Panel composer entri baru di atas timeline
         self.composer = tk.Frame(self, padx=18, pady=12)
         self.composer.pack(fill="x")
-
         self.comp_top = tk.Frame(self.composer)
         self.comp_top.pack(fill="x", pady=(0, 8))
-
         self.stamp_lbl = tk.Label(self.comp_top, text="NEW LOG // STAMP", font=("Cascadia Mono", 8, "bold"))
         self.stamp_lbl.pack(side="left", padx=(0, 10))
 
@@ -839,24 +1089,19 @@ class LogView(BaseView):
         self.btn_log = HudButton(self.comp_top, "+ RECORD (Ctrl+Enter)", self._add_entry, padx=10, pady=2, primary=True)
         self.btn_log.pack(side="right")
 
-        self.input_box = tk.Text(
-            self.composer, height=3, wrap="word", bd=0, highlightthickness=1, padx=10, pady=8, insertwidth=2
-        )
+        self.input_box = tk.Text(self.composer, height=3, wrap="word", bd=0, highlightthickness=1, padx=10, pady=8, insertwidth=2)
         self.input_box.pack(fill="x")
         self.input_box.bind("<Control-Return>", lambda _e: (self._add_entry(), "break")[1])
 
         self.div = tk.Frame(self, height=1)
         self.div.pack(fill="x")
 
-        # Timeline vertikal yang dapat di-scroll
-        self._body_labels: list[tk.Label] = []
         self.scroll = ScrollFrame(self)
         self.scroll.pack(fill="both", expand=True, padx=14, pady=8)
         self.scroll.canvas.bind("<Configure>", self._sync_wrap, add="+")
 
     def _sync_wrap(self, e: tk.Event | None = None) -> None:
-        w = e.width if e else self.scroll.canvas.winfo_width()
-        wrap = max(180, w - 90)
+        wrap = max(180, (e.width if e else self.scroll.canvas.winfo_width()) - 90)
         for lbl in self._body_labels:
             if lbl.winfo_exists():
                 lbl.configure(wraplength=wrap)
@@ -892,61 +1137,34 @@ class LogView(BaseView):
         if not t:
             return
 
-        shown = [
-            (i, e) for i, e in enumerate(self.entries)
-            if not self.query or self.query in e["body"].lower() or self.query in e["tag"].lower()
-        ]
+        shown = [(i, e) for i, e in enumerate(self.entries) if not self.query or self.query in e["body"].lower() or self.query in e["tag"].lower()]
         if not shown:
-            tk.Label(
-                self.scroll.inner,
-                text="Timeline kosong. Tulis catatan di atas lalu tekan Ctrl+Enter.",
-                font=("Cascadia Mono", 9), bg=t.surface, fg=t.muted, pady=28,
-            ).pack(fill="x")
+            tk.Label(self.scroll.inner, text="Timeline kosong. Tulis catatan di atas lalu tekan Ctrl+Enter.", font=("Cascadia Mono", 9), bg=t.surface, fg=t.muted, pady=28).pack(fill="x")
             return
 
+        wrap = max(180, self.scroll.canvas.winfo_width() - 90)
         for idx, entry in shown:
             col = self._tag_color(entry["tag"], t)
             row = tk.Frame(self.scroll.inner, bg=t.surface)
             row.pack(fill="x", padx=6, pady=4)
 
-            # Rel node timeline di sisi kiri
             rail = tk.Frame(row, bg=t.surface, width=26)
             rail.pack(side="left", fill="y", padx=(0, 8))
             tk.Label(rail, text="◈", font=("Segoe UI", 11, "bold"), bg=t.surface, fg=col).pack(pady=(6, 0))
             tk.Frame(rail, width=2, bg=t.border).pack(fill="y", expand=True, pady=(2, 0))
 
-            # Kartu entri log
-            card = tk.Frame(
-                row, bg=t.surface_alt, padx=12, pady=9,
-                highlightthickness=1, highlightbackground=t.border,
-            )
+            card = tk.Frame(row, bg=t.surface_alt, padx=12, pady=9, highlightthickness=1, highlightbackground=t.border)
             card.pack(side="left", fill="both", expand=True)
 
             hdr = tk.Frame(card, bg=t.surface_alt)
             hdr.pack(fill="x", pady=(0, 5))
-
-            tk.Label(
-                hdr, text=entry["stamp"].replace(" ", " // "),
-                font=("Cascadia Mono", 8, "bold"), bg=t.surface_alt, fg=t.accent,
-            ).pack(side="left")
-
-            tk.Label(
-                hdr, text=f" {entry['tag']} ", font=("Cascadia Mono", 7, "bold"),
-                bg=t.surface, fg=col, highlightthickness=1, highlightbackground=col,
-            ).pack(side="left", padx=(10, 0))
-
-            del_b = tk.Label(
-                hdr, text="✕", font=("Cascadia Mono", 8, "bold"),
-                bg=t.surface_alt, fg=t.muted, padx=5, cursor="hand2",
-            )
+            tk.Label(hdr, text=entry["stamp"].replace(" ", " // "), font=("Cascadia Mono", 8, "bold"), bg=t.surface_alt, fg=t.accent).pack(side="left")
+            tk.Label(hdr, text=f" {entry['tag']} ", font=("Cascadia Mono", 7, "bold"), bg=t.surface, fg=col, highlightthickness=1, highlightbackground=col).pack(side="left", padx=(10, 0))
+            del_b = tk.Label(hdr, text="✕", font=("Cascadia Mono", 8, "bold"), bg=t.surface_alt, fg=t.muted, padx=5, cursor="hand2")
             del_b.pack(side="right")
             del_b.bind("<Button-1>", lambda _e, i=idx: self._delete_entry(i))
 
-            wrap = max(180, self.scroll.canvas.winfo_width() - 90)
-            b_lbl = tk.Label(
-                card, text=entry["body"], font=("Segoe UI", self._font_size),
-                bg=t.surface_alt, fg=t.ink, anchor="w", justify="left", wraplength=wrap,
-            )
+            b_lbl = tk.Label(card, text=entry["body"], font=("Segoe UI", self._font_size), bg=t.surface_alt, fg=t.ink, anchor="w", justify="left", wraplength=wrap)
             b_lbl.pack(fill="x")
             self._body_labels.append(b_lbl)
 
@@ -958,22 +1176,18 @@ class LogView(BaseView):
             active = tg == self.active_tag
             col = self._tag_color(tg, t)
             b.apply_style(
-                bg=t.accent_dim if active else t.surface,
-                hover_bg=t.accent_dim,
-                fg=col if active else t.muted,
-                border=col if active else t.border,
-                accent=col,
-                accent_fg=t.accent_fg,
+                bg=t.accent_dim if active else t.surface, hover_bg=t.accent_dim,
+                fg=col if active else t.muted, border=col if active else t.border,
+                accent=col, accent_fg=t.accent_fg,
             )
 
     def load_text(self, text: str) -> None:
         self.entries.clear()
-        rx = re.compile(r"^\[(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}(?::\d{2})?)\]\s*(?:\[(INFO|WORK|IDEA|WARN)\]\s*)?(.*)$")
         for raw in text.splitlines():
             s = raw.strip()
             if not s:
                 continue
-            m = rx.match(s)
+            m = _RE_LOG_LINE.match(s)
             if m:
                 self.entries.append({"stamp": m.group(1), "tag": m.group(2) or "INFO", "body": m.group(3).strip()})
             elif self.entries:
@@ -983,10 +1197,7 @@ class LogView(BaseView):
         self._render()
 
     def dump_text(self) -> str:
-        return "\n".join(
-            f"[{e['stamp']}] [{e['tag']}] {e['body'].replace(chr(10), ' | ')}"
-            for e in self.entries
-        )
+        return "\n".join(f"[{e['stamp']}] [{e['tag']}] {e['body'].replace(chr(10), ' | ')}" for e in self.entries)
 
     def apply_theme(self, t: Theme, font_size: int) -> None:
         self._theme, self._font_size = t, font_size
@@ -1013,9 +1224,7 @@ class LogView(BaseView):
     def search(self, query: str) -> int:
         self.query = query.strip().lower()
         self._render()
-        if not self.query:
-            return 0
-        return sum(1 for e in self.entries if self.query in e["body"].lower() or self.query in e["tag"].lower())
+        return sum(1 for e in self.entries if self.query in e["body"].lower() or self.query in e["tag"].lower()) if self.query else 0
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -1041,13 +1250,11 @@ class CodeView(BaseView):
 
         self.top_bar = tk.Frame(self, padx=14, pady=7)
         self.top_bar.pack(fill="x")
-
         self.btn_lang = HudButton(self.top_bar, "LANG: PYTHON", self._cycle_lang, padx=9, pady=2)
         self.btn_wrap = HudButton(self.top_bar, "WRAP: OFF", self._toggle_wrap, padx=8, pady=2)
         self.btn_ind = HudButton(self.top_bar, "INDENT >", lambda: self._indent(True), padx=8, pady=2)
         self.btn_ded = HudButton(self.top_bar, "< DEDENT", lambda: self._indent(False), padx=8, pady=2)
         self.btn_copy = HudButton(self.top_bar, "COPY ALL", self._copy_all, padx=9, pady=2)
-
         for b in (self.btn_lang, self.btn_wrap, self.btn_ind, self.btn_ded):
             b.pack(side="left", padx=(0, 5))
         self.btn_copy.pack(side="right")
@@ -1057,27 +1264,14 @@ class CodeView(BaseView):
 
         self.body = tk.Frame(self)
         self.body.pack(fill="both", expand=True)
-
         self.gutter = tk.Canvas(self.body, width=46, bd=0, highlightthickness=0)
         self.gutter_div = tk.Frame(self.body, width=1)
         self.editor = tk.Text(
-            self.body,
-            undo=True,
-            autoseparators=True,
-            maxundo=128,
-            wrap="none",
-            bd=0,
-            highlightthickness=0,
-            padx=16,
-            pady=12,
-            spacing1=2,
-            spacing2=2,
-            spacing3=3,
-            insertwidth=2,
+            self.body, undo=True, autoseparators=True, maxundo=128, wrap="none",
+            bd=0, highlightthickness=0, padx=16, pady=12, spacing1=2, spacing2=2, spacing3=3, insertwidth=2,
         )
         self.scroll = SlimScrollbar(self.body, self._on_scroll)
         self.editor.configure(yscrollcommand=self._on_yview)
-
         self.gutter.pack(side="left", fill="y")
         self.gutter_div.pack(side="left", fill="y")
         self.scroll.pack(side="right", fill="y", padx=(0, 4), pady=6)
@@ -1115,7 +1309,7 @@ class CodeView(BaseView):
 
     def _smart_enter(self, _e: tk.Event) -> str:
         line = self.editor.get("insert linestart", "insert")
-        indent = re.match(r"^(\s*)", line).group(1)  # type: ignore[union-attr]
+        indent = line[: len(line) - len(line.lstrip(" "))]
         extra = "    " if line.rstrip().endswith((":", "{", "[")) else ""
         self.editor.insert("insert", f"\n{indent}{extra}")
         self.editor.see("insert")
@@ -1147,14 +1341,10 @@ class CodeView(BaseView):
         for tag in ("c_kw", "c_str", "c_num", "c_com"):
             self.editor.tag_remove(tag, "1.0", "end")
         txt = self.editor.get("1.0", "end-1c")
-        for rx, tag in (
-            (self._RE_KW, "c_kw"),
-            (self._RE_NUM, "c_num"),
-            (self._RE_STRING, "c_str"),
-            (self._RE_COMMENT, "c_com"),
-        ):
-            for m in rx.finditer(txt):
-                self.editor.tag_add(tag, f"1.0+{m.start()}c", f"1.0+{m.end()}c")
+        if txt:
+            for rx, tag in ((self._RE_KW, "c_kw"), (self._RE_NUM, "c_num"), (self._RE_STRING, "c_str"), (self._RE_COMMENT, "c_com")):
+                for m in rx.finditer(txt):
+                    self.editor.tag_add(tag, f"1.0+{m.start()}c", f"1.0+{m.end()}c")
         self._draw_lines()
 
     def _draw_lines(self) -> None:
@@ -1228,32 +1418,13 @@ class CodeView(BaseView):
         self.editor.focus_set()
 
     def search(self, query: str) -> int:
-        self.editor.tag_remove("match", "1.0", "end")
-        if not query:
-            return 0
-        count, pos, first = 0, "1.0", None
-        while pos := self.editor.search(query, pos, "end", nocase=True):
-            first = first or pos
-            end = f"{pos}+{len(query)}c"
-            self.editor.tag_add("match", pos, end)
-            pos = end
-            count += 1
-        if first:
-            self.editor.see(first)
-        return count
+        return _text_search(self.editor, query)
 
     def replace_all(self, query: str, rep: str) -> int:
-        if not query:
-            return 0
-        count, pos = 0, "1.0"
-        while pos := self.editor.search(query, pos, "end", nocase=True):
-            end = f"{pos}+{len(query)}c"
-            self.editor.delete(pos, end)
-            self.editor.insert(pos, rep)
-            pos = f"{pos}+{len(rep)}c"
-            count += 1
-        self._highlight()
-        return count
+        n = _text_replace_all(self.editor, query, rep)
+        if n:
+            self._highlight()
+        return n
 
 
 VIEW_CLASSES: dict[str, type[BaseView]] = {

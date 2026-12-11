@@ -1,4 +1,4 @@
-"""Nexus Note — Aplikasi catatan desktop Sci-Fi Modern dengan 5 tampilan mode unik."""
+"""Nexus Note — Aplikasi catatan desktop Sci-Fi Modern dengan multi-tab & Vault kartu."""
 
 from __future__ import annotations
 
@@ -6,10 +6,12 @@ import ctypes
 import json
 import sys
 import tkinter as tk
+from dataclasses import dataclass, field
 from pathlib import Path
 from tkinter import filedialog, messagebox
 
 from themes import THEME_ORDER, THEMES, Theme
+from vault import VaultView
 from views import (
     MODE_METAS,
     MODE_ORDER,
@@ -29,6 +31,31 @@ FILE_TYPES = (
     ("Code / Config", "*.py *.js *.ts *.json *.sql *.yaml *.yml *.toml"),
     ("All Files", "*.*"),
 )
+MODE_BY_KEY = {m.key: m for m in MODE_METAS}
+
+
+@dataclass
+class TabDoc:
+    """State ringan untuk satu tab terbuka (tanpa menduplikasi widget GUI)."""
+
+    tab_id: int
+    mode: str
+    path: Path | None = None
+    text: str = ""
+    meta: dict = field(default_factory=dict)
+    dirty: bool = False
+
+    def is_blank_untitled(self) -> bool:
+        return (
+            self.path is None
+            and not self.dirty
+            and not self.text.strip()
+            and not str(self.meta.get("t", "")).strip()
+        )
+
+    def label(self) -> str:
+        raw = self.path.name if self.path else (str(self.meta.get("t", "")).strip() or "Untitled")
+        return raw if len(raw) <= 18 else raw[:15] + "..."
 
 
 def _register_file_association() -> None:
@@ -49,13 +76,11 @@ def _register_file_association() -> None:
             with winreg.CreateKey(root, subkey) as k:
                 winreg.SetValueEx(k, name, 0, winreg.REG_SZ, val)
 
-        # 1. Asosiasi langsung .nxnote -> langsung buka di NexusNote.exe saat klik 2x
         set_val(r"Software\Classes\.nxnote", "", "NexusNote.Document")
         set_val(r"Software\Classes\NexusNote.Document", "", "Nexus Note Document")
         set_val(r"Software\Classes\NexusNote.Document\DefaultIcon", "", f"{exe_str},0")
         set_val(r"Software\Classes\NexusNote.Document\shell\open\command", "", open_cmd)
 
-        # 2. Daftarkan aplikasi ke menu "Open with" Windows untuk .txt / .md / .log
         app_key = r"Software\Classes\Applications\NexusNote.exe"
         set_val(app_key, "FriendlyAppName", "NEXUS // NOTE")
         set_val(app_key + r"\DefaultIcon", "", f"{exe_str},0")
@@ -63,7 +88,6 @@ def _register_file_association() -> None:
         for ext in (".nxnote", ".txt", ".md", ".log"):
             set_val(app_key + r"\SupportedTypes", ext, "")
 
-        # Beri tahu File Explorer agar ikon & asosiasi langsung aktif
         ctypes.windll.shell32.SHChangeNotify(0x08000000, 0, None, None)
     except Exception:
         pass
@@ -113,7 +137,7 @@ def _make_hud_icon(master: tk.Misc) -> tk.PhotoImage:
 
 
 class NexusNoteApp:
-    """Shell HUD utama dengan sidebar navigasi dan 5 tampilan mode interaktif."""
+    """Shell HUD utama dengan multi-tab bergaya Notepad, Vault kartu, dan 5 mode."""
 
     def __init__(self, root: tk.Tk, initial_file: str | None = None) -> None:
         self.root = root
@@ -121,16 +145,26 @@ class NexusNoteApp:
         self.theme_key: str = self._cfg.get("theme", "cyan")
         if self.theme_key not in THEMES:
             self.theme_key = "cyan"
-        self.mode_key: str = self._cfg.get("mode", "notes")
-        if self.mode_key not in VIEW_CLASSES:
-            self.mode_key = "notes"
+        start_mode = self._cfg.get("mode", "notes")
+        if start_mode != "vault" and start_mode not in VIEW_CLASSES:
+            start_mode = "notes"
+        self.mode_key: str = start_mode
         self.font_size: int = max(9, min(24, int(self._cfg.get("font_size", 11))))
 
-        self._files: dict[str, Path | None] = {k: None for k in MODE_ORDER}
-        self._dirty: dict[str, bool] = {k: False for k in MODE_ORDER}
         self.recent_files: list[str] = [
-            p for p in self._cfg.get("recent", []) if isinstance(p, str)
-        ][:5]
+            p for p in self._cfg.get("recent", []) if isinstance(p, str) and Path(p).is_file()
+        ][:30]
+        self.pinned_files: set[str] = {
+            p for p in self._cfg.get("pinned", []) if isinstance(p, str) and Path(p).is_file()
+        }
+        self.archived_files: set[str] = {
+            p for p in self._cfg.get("archived", []) if isinstance(p, str) and Path(p).is_file()
+        }
+
+        self.tabs: list[TabDoc] = []
+        self._next_tab_id: int = 1
+        self.active_tab_id: int | None = None
+        self._restoring: bool = False
         self._sidebar_open: bool = True
         self._find_visible: bool = False
         self._toast_job: str | None = None
@@ -143,15 +177,15 @@ class NexusNoteApp:
         self._build_shell()
         self._bind_shortcuts()
         self.apply_theme(self.theme_key, silent=True)
-        self.switch_mode(self.mode_key, silent=True)
-        self._render_recent()
-        self.root.after(250, _register_file_association)
 
         if initial_file and Path(initial_file).is_file():
             self._load_file(Path(initial_file))
+        elif start_mode == "vault":
+            self.open_vault(silent=True)
         else:
-            self._update_title()
-            self._refresh_telemetry()
+            self.create_tab(start_mode, silent=True)
+
+        self.root.after(250, _register_file_association)
 
     # ── Setup & Layout Shell ──────────────────────────────────────────────
     def _setup_window(self) -> None:
@@ -169,10 +203,9 @@ class NexusNoteApp:
         self.main_split = tk.Frame(self.root, bd=0, highlightthickness=0)
         self.main_split.pack(fill="both", expand=True)
 
-        # 1. Sidebar Kiri (auto-fit terhadap DPI Windows agar teks tidak pernah terpotong)
+        # 1. Sidebar Kiri (auto-fit terhadap DPI Windows)
         self.sidebar = tk.Frame(self.main_split, bd=0, highlightthickness=0)
         self.sidebar.pack(side="left", fill="y")
-
         self.side_div = tk.Frame(self.main_split, width=1, bd=0, highlightthickness=0)
         self.side_div.pack(side="left", fill="y")
 
@@ -191,12 +224,21 @@ class NexusNoteApp:
         self.side_sep1.pack(fill="x")
 
         self.nav_hdr = tk.Label(
-            self.sidebar, text="MODES  [CTRL+1..5]", font=("Cascadia Mono", 7, "bold"),
+            self.sidebar, text="WORKSPACE  [CTRL+E / 1..5]", font=("Cascadia Mono", 7, "bold"),
             anchor="w", padx=14, pady=8,
         )
         self.nav_hdr.pack(fill="x")
 
         self.nav_items: dict[str, NavItem] = {}
+        vault_nav = NavItem(
+            self.sidebar, "▤", "00 FILES", "Recent, pin & arsip", lambda: self.open_vault()
+        )
+        vault_nav.pack(fill="x", pady=(1, 4))
+        self.nav_items["vault"] = vault_nav
+
+        self.side_sep_modes = tk.Frame(self.sidebar, height=1)
+        self.side_sep_modes.pack(fill="x", pady=(2, 4))
+
         for meta in MODE_METAS:
             item = NavItem(
                 self.sidebar,
@@ -208,21 +250,9 @@ class NexusNoteApp:
             item.pack(fill="x", pady=1)
             self.nav_items[meta.key] = item
 
-        # Daftar File Terakhir (Recent Files) di sidebar
-        self.side_sep_rec = tk.Frame(self.sidebar, height=1)
-        self.side_sep_rec.pack(fill="x", pady=(8, 0))
-        self.rec_hdr = tk.Label(
-            self.sidebar, text="RECENT FILES", font=("Cascadia Mono", 7, "bold"),
-            anchor="w", padx=14, pady=6,
-        )
-        self.rec_hdr.pack(fill="x")
-        self.rec_box = tk.Frame(self.sidebar, padx=10)
-        self.rec_box.pack(fill="x")
-
-        # Panel Bawah Sidebar (Tema HUD + Jam Sistem)
+        # Panel Bawah Sidebar (Tema HUD)
         self.side_bottom = tk.Frame(self.sidebar, padx=12, pady=12)
         self.side_bottom.pack(side="bottom", fill="x")
-
         self.side_sep2 = tk.Frame(self.sidebar, height=1)
         self.side_sep2.pack(side="bottom", fill="x")
 
@@ -236,12 +266,8 @@ class NexusNoteApp:
         self.theme_btns: dict[str, HudButton] = {}
         for idx, key in enumerate(THEME_ORDER):
             b = HudButton(
-                self.theme_grid,
-                THEMES[key].code,
-                lambda k=key: self.apply_theme(k),
-                font=("Cascadia Mono", 7, "bold"),
-                padx=6,
-                pady=3,
+                self.theme_grid, THEMES[key].code, lambda k=key: self.apply_theme(k),
+                font=("Cascadia Mono", 7, "bold"), padx=6, pady=3,
             )
             b.grid(row=idx // 2, column=idx % 2, sticky="ew", padx=2, pady=2)
             self.theme_grid.columnconfigure(idx % 2, weight=1)
@@ -252,11 +278,18 @@ class NexusNoteApp:
         )
         self.sys_lbl.pack(fill="x", pady=(10, 0))
 
-        # 2. Panel Kanan (Command Bar + Find Bar + Stage Mode + Footer)
+        # 2. Panel Kanan (Multi-Tab Header + Command Bar + Find + Stage + Footer)
         self.right_pane = tk.Frame(self.main_split, bd=0, highlightthickness=0)
         self.right_pane.pack(side="left", fill="both", expand=True)
 
-        self.cmd_bar = tk.Frame(self.right_pane, padx=14, pady=9)
+        # Bar Multi-Tab di bagian paling atas header (seperti Windows 11 Notepad)
+        self.tab_bar = tk.Frame(self.right_pane, padx=10, pady=4)
+        self.tab_bar.pack(fill="x")
+        self.tab_div = tk.Frame(self.right_pane, height=1)
+        self.tab_div.pack(fill="x")
+
+        # Command Bar
+        self.cmd_bar = tk.Frame(self.right_pane, padx=14, pady=8)
         self.cmd_bar.pack(fill="x")
 
         self.btn_side = HudButton(self.cmd_bar, "«", self.toggle_sidebar, padx=8, pady=4)
@@ -277,20 +310,15 @@ class NexusNoteApp:
         self.btn_new = HudButton(self.cmd_bar, "NEW", self.new_file, padx=8)
 
         for b in (
-            self.btn_zoom_in,
-            self.btn_zoom_out,
-            self.btn_find,
-            self.btn_save_as,
-            self.btn_save,
-            self.btn_open,
-            self.btn_new,
+            self.btn_zoom_in, self.btn_zoom_out, self.btn_find,
+            self.btn_save_as, self.btn_save, self.btn_open, self.btn_new,
         ):
             b.pack(side="right", padx=(5, 0))
 
         self.cmd_div = tk.Frame(self.right_pane, height=1)
         self.cmd_div.pack(fill="x")
 
-        # Bar Pencarian Universal (bekerja di semua 5 mode)
+        # Bar Pencarian Universal
         self.find_bar = tk.Frame(self.right_pane, padx=14, pady=6)
         self.find_var = tk.StringVar()
         self.rep_var = tk.StringVar()
@@ -299,12 +327,10 @@ class NexusNoteApp:
         self.match_lbl = tk.Label(self.find_bar, text="", font=("Cascadia Mono", 8, "bold"))
 
         self.find_entry = tk.Entry(
-            self.find_bar, textvariable=self.find_var, width=22, font=("Cascadia Mono", 9),
-            bd=0, highlightthickness=1,
+            self.find_bar, textvariable=self.find_var, width=22, font=("Cascadia Mono", 9), bd=0, highlightthickness=1
         )
         self.rep_entry = tk.Entry(
-            self.find_bar, textvariable=self.rep_var, width=18, font=("Cascadia Mono", 9),
-            bd=0, highlightthickness=1,
+            self.find_bar, textvariable=self.rep_var, width=18, font=("Cascadia Mono", 9), bd=0, highlightthickness=1
         )
         self.btn_rep_all = HudButton(self.find_bar, "REPLACE ALL", self._replace_all, padx=8, pady=2)
         self.btn_close_find = HudButton(self.find_bar, "✕", self.close_find_bar, padx=7, pady=2)
@@ -320,7 +346,7 @@ class NexusNoteApp:
         self.find_entry.bind("<KeyRelease>", lambda _e: self._run_search())
         self.find_entry.bind("<Return>", lambda _e: self._run_search())
 
-        # Stage Konsol Utama (1px border + 2px accent scan-bar)
+        # Stage Konsol Utama
         self.stage_wrap = tk.Frame(self.right_pane, padx=12, pady=10)
         self.stage_wrap.pack(fill="both", expand=True)
 
@@ -355,9 +381,7 @@ class NexusNoteApp:
         self.metric_pill.pack(side="left", padx=(12, 0))
 
         self.hint_lbl = tk.Label(
-            self.footer,
-            text="CTRL+1..5  •  CTRL+S  •  CTRL+B",
-            font=("Cascadia Mono", 7),
+            self.footer, text="CTRL+N TAB  •  CTRL+W TUTUP  •  CTRL+S SIMPAN", font=("Cascadia Mono", 7)
         )
         self.hint_lbl.pack(side="right")
 
@@ -365,6 +389,9 @@ class NexusNoteApp:
         bindings = {
             "<Control-n>": self.new_file,
             "<Control-N>": self.new_file,
+            "<Control-w>": self.close_active_tab,
+            "<Control-W>": self.close_active_tab,
+            "<Control-Tab>": self.next_tab,
             "<Control-o>": self.open_file,
             "<Control-O>": self.open_file,
             "<Control-s>": self.save_file,
@@ -376,6 +403,8 @@ class NexusNoteApp:
             "<Control-T>": self.cycle_theme,
             "<Control-b>": self.toggle_sidebar,
             "<Control-B>": self.toggle_sidebar,
+            "<Control-e>": self.open_vault,
+            "<Control-E>": self.open_vault,
             "<Control-plus>": lambda: self.change_font_size(1),
             "<Control-equal>": lambda: self.change_font_size(1),
             "<Control-minus>": lambda: self.change_font_size(-1),
@@ -388,59 +417,242 @@ class NexusNoteApp:
         for seq, fn in bindings.items():
             self.root.bind(seq, lambda _e, f=fn: (f(), "break")[1])
 
-    # ── Manajemen View Mode & Tema ────────────────────────────────────────
+    # ── Manajemen Multi-Tab Ringan ────────────────────────────────────────
+    @property
+    def active_tab(self) -> TabDoc | None:
+        if self.mode_key == "vault" or self.active_tab_id is None:
+            return None
+        return next((t for t in self.tabs if t.tab_id == self.active_tab_id), None)
+
     @property
     def current_file(self) -> Path | None:
-        return self._files[self.mode_key]
-
-    @current_file.setter
-    def current_file(self, value: Path | None) -> None:
-        self._files[self.mode_key] = value
+        tab = self.active_tab
+        return tab.path if tab else None
 
     @property
     def is_dirty(self) -> bool:
-        return self._dirty[self.mode_key]
+        tab = self.active_tab
+        return tab.dirty if tab else False
 
-    @is_dirty.setter
-    def is_dirty(self, value: bool) -> None:
-        self._dirty[self.mode_key] = value
+    def _snapshot_active_tab(self) -> None:
+        tab = self.active_tab
+        if tab is not None and self.active_view is not None and not isinstance(self.active_view, VaultView):
+            tab.text = self.active_view.dump_text()
+            tab.meta = self.active_view.get_meta()
 
     def _get_or_create_view(self, key: str) -> BaseView:
         if key not in self._views:
-            v = VIEW_CLASSES[key](
-                self.stage,
-                lambda k=key: self._on_view_change(k),
-                self._show_toast,
-            )
+            if key == "vault":
+                v: BaseView = VaultView(
+                    self.stage,
+                    on_open_file=self._load_file,
+                    on_new_note=lambda: self.create_tab("notes"),
+                    on_browse_open=self.open_file,
+                    on_pin_toggle=self._toggle_pin,
+                    on_archive_toggle=self._toggle_archive,
+                    on_remove_entry=self._remove_recent,
+                    on_delete_disk=self._delete_file_disk,
+                    on_toast=self._show_toast,
+                )
+            else:
+                v = VIEW_CLASSES[key](self.stage, self._on_view_change, self._show_toast)
             v.apply_theme(THEMES[self.theme_key], self.font_size)
             self._views[key] = v
         return self._views[key]
 
-    def switch_mode(self, key: str, *, silent: bool = False, text_override: str | None = None) -> None:
-        if key not in VIEW_CLASSES:
-            return
+    def _show_stage_view(self, key: str) -> BaseView:
         if self.active_view is not None:
             self.active_view.pack_forget()
-
         self.mode_key = key
         view = self._get_or_create_view(key)
         view.pack(fill="both", expand=True)
         self.active_view = view
+        return view
 
-        if text_override is not None:
-            view.load_text(text_override)
+    def create_tab(
+        self,
+        mode: str = "notes",
+        *,
+        path: Path | None = None,
+        text: str = "",
+        meta: dict | None = None,
+        silent: bool = False,
+    ) -> TabDoc:
+        self._snapshot_active_tab()
+        tab = TabDoc(
+            tab_id=self._next_tab_id,
+            mode=mode if mode in VIEW_CLASSES else "notes",
+            path=path,
+            text=text,
+            meta=dict(meta or {}),
+            dirty=False,
+        )
+        self._next_tab_id += 1
+        self.tabs.append(tab)
+        self.activate_tab(tab.tab_id, silent=silent)
+        return tab
+
+    def activate_tab(self, tab_id: int, *, silent: bool = False) -> None:
+        target = next((t for t in self.tabs if t.tab_id == tab_id), None)
+        if target is None:
+            return
+        if self.active_tab_id != tab_id or self.mode_key == "vault":
+            self._snapshot_active_tab()
+        self.active_tab_id = target.tab_id
+        view = self._show_stage_view(target.mode)
+
+        self._restoring = True
+        view.load_text(target.text)
+        if target.meta:
+            view.set_meta(target.meta)
+        self._restoring = False
 
         if self._find_visible:
             self._run_search()
-
-        meta = next(m for m in MODE_METAS if m.key == key)
         self._style_nav()
+        self._render_tabs()
         self._update_title()
         self._refresh_telemetry()
         view.focus_main()
         if not silent:
-            self._show_toast(f"VIEW // {meta.title}")
+            self._show_toast(f"TAB // {target.label()}")
 
+    def close_tab(self, tab_id: int) -> bool:
+        idx = next((i for i, t in enumerate(self.tabs) if t.tab_id == tab_id), -1)
+        if idx < 0:
+            return False
+        tab = self.tabs[idx]
+        if tab.dirty:
+            self.activate_tab(tab_id, silent=True)
+            if not self._confirm_discard_tab(tab):
+                return False
+        self.tabs.pop(idx)
+        if self.active_tab_id == tab_id:
+            self.active_tab_id = None
+            if self.tabs:
+                nxt = self.tabs[min(idx, len(self.tabs) - 1)]
+                self.activate_tab(nxt.tab_id, silent=True)
+            else:
+                self.open_vault(silent=True)
+        else:
+            self._render_tabs()
+        return True
+
+    def close_active_tab(self) -> None:
+        if self.active_tab is not None:
+            self.close_tab(self.active_tab.tab_id)
+
+    def next_tab(self) -> None:
+        if not self.tabs:
+            return
+        if self.active_tab is None:
+            self.activate_tab(self.tabs[0].tab_id, silent=True)
+            return
+        cur_idx = next(i for i, t in enumerate(self.tabs) if t.tab_id == self.active_tab_id)
+        self.activate_tab(self.tabs[(cur_idx + 1) % len(self.tabs)].tab_id, silent=True)
+
+    def open_vault(self, *, silent: bool = False) -> None:
+        self._snapshot_active_tab()
+        view = self._show_stage_view("vault")
+        if isinstance(view, VaultView):
+            view.set_data(self.recent_files, self.pinned_files, self.archived_files)
+        if self._find_visible:
+            self._run_search()
+        self._style_nav()
+        self._render_tabs()
+        self._update_title()
+        self._refresh_telemetry()
+        if not silent:
+            self._show_toast("VIEW // 00 FILES")
+
+    def switch_mode(self, key: str, *, silent: bool = False) -> None:
+        """Logika pindah mode dari sidebar: dari 00 FILES selalu buka lembar kosong baru."""
+        if key == "vault":
+            self.open_vault(silent=silent)
+            return
+        if key not in VIEW_CLASSES:
+            return
+
+        coming_from_vault = self.mode_key == "vault"
+        self._snapshot_active_tab()
+
+        if coming_from_vault:
+            # Dari halaman 00 FILES ke mode catatan -> selalu buka tab baru yang bersih/kosong
+            blank = next((t for t in self.tabs if t.mode == key and t.is_blank_untitled()), None)
+            if blank is not None:
+                self.activate_tab(blank.tab_id, silent=silent)
+            else:
+                self.create_tab(key, silent=silent)
+            return
+
+        # Dari mode lain: jika sudah ada tab kosong untuk mode tujuan gunakan itu, atau buka tab baru
+        cur = self.active_tab
+        if cur is not None and cur.mode == key:
+            return
+        existing = next((t for t in reversed(self.tabs) if t.mode == key), None)
+        if existing is not None:
+            self.activate_tab(existing.tab_id, silent=silent)
+        else:
+            self.create_tab(key, silent=silent)
+
+    def _render_tabs(self) -> None:
+        for w in self.tab_bar.winfo_children():
+            w.destroy()
+        t = THEMES[self.theme_key]
+        is_vault = self.mode_key == "vault"
+
+        for tab in self.tabs:
+            active = (not is_vault) and (tab.tab_id == self.active_tab_id)
+            bg = t.surface if active else t.chrome
+            fg = t.accent if active else t.muted
+            border = t.accent if active else t.border
+
+            pill = tk.Frame(
+                self.tab_bar, bg=bg, bd=0, highlightthickness=1,
+                highlightbackground=border, highlightcolor=border, cursor="hand2",
+            )
+            pill.pack(side="left", padx=(0, 4))
+
+            if active:
+                tk.Frame(pill, height=2, bg=t.accent).pack(fill="x")
+
+            inner = tk.Frame(pill, bg=bg, padx=7, pady=3, cursor="hand2")
+            inner.pack(fill="both")
+
+            glyph = MODE_BY_KEY[tab.mode].glyph
+            dot = "● " if tab.dirty else ""
+            lbl = tk.Label(
+                inner, text=f"{glyph} {dot}{tab.label()}",
+                font=("Cascadia Mono", 8, "bold" if active else "normal"),
+                bg=bg, fg=fg, cursor="hand2",
+            )
+            lbl.pack(side="left")
+
+            cls_b = tk.Label(
+                inner, text="×", font=("Cascadia Mono", 9, "bold"),
+                bg=bg, fg=t.muted, padx=5, cursor="hand2",
+            )
+            cls_b.pack(side="left", padx=(4, 0))
+
+            for w in (pill, inner, lbl):
+                w.bind("<Button-1>", lambda _e, tid=tab.tab_id: self.activate_tab(tid, silent=True))
+            cls_b.bind("<Enter>", lambda _e, w=cls_b: w.configure(fg=t.danger))
+            cls_b.bind("<Leave>", lambda _e, w=cls_b: w.configure(fg=t.muted))
+            cls_b.bind("<Button-1>", lambda _e, tid=tab.tab_id: (self.close_tab(tid), "break")[1])
+
+        # Tombol '+' untuk membuka tab catatan baru (seperti Notepad)
+        add_mode = self.mode_key if self.mode_key in VIEW_CLASSES else "notes"
+        add_btn = HudButton(
+            self.tab_bar, "+", lambda m=add_mode: self.create_tab(m),
+            font=("Cascadia Mono", 9, "bold"), padx=8, pady=2,
+        )
+        add_btn.apply_style(
+            bg=t.surface_alt, hover_bg=t.accent_dim, fg=t.accent,
+            border=t.border, accent=t.accent, accent_fg=t.accent_fg,
+        )
+        add_btn.pack(side="left", padx=(2, 0))
+
+    # ── Tema & Kontrol Tampilan ───────────────────────────────────────────
     def apply_theme(self, key: str, *, silent: bool = False) -> None:
         t: Theme = THEMES[key]
         self.theme_key = key
@@ -452,23 +664,21 @@ class NexusNoteApp:
         self.find_bar.configure(bg=t.bg)
 
         for fr in (
-            self.sidebar, self.brand_box, self.rec_box, self.side_bottom,
-            self.theme_grid, self.cmd_bar, self.footer,
+            self.sidebar, self.brand_box, self.side_bottom,
+            self.theme_grid, self.tab_bar, self.cmd_bar, self.footer,
         ):
             fr.configure(bg=t.chrome)
         for div in (
-            self.side_div, self.side_sep1, self.side_sep_rec, self.side_sep2,
-            self.cmd_div, self.foot_div,
+            self.side_div, self.side_sep1, self.side_sep_modes, self.side_sep2,
+            self.tab_div, self.cmd_div, self.foot_div,
         ):
             div.configure(bg=t.border)
 
         self.brand_title.configure(bg=t.chrome, fg=t.accent)
         self.brand_sub.configure(bg=t.chrome, fg=t.muted)
         self.nav_hdr.configure(bg=t.chrome, fg=t.muted)
-        self.rec_hdr.configure(bg=t.chrome, fg=t.muted)
         self.theme_hdr.configure(bg=t.chrome, fg=t.muted)
         self.sys_lbl.configure(bg=t.chrome, fg=t.ok)
-
         self.file_badge.configure(
             bg=t.surface_alt, fg=t.ink, highlightbackground=t.border, highlightcolor=t.border
         )
@@ -516,7 +726,7 @@ class NexusNoteApp:
         self.hint_lbl.configure(bg=t.chrome, fg=t.muted)
 
         self._style_nav()
-        self._render_recent()
+        self._render_tabs()
         for v in self._views.values():
             v.apply_theme(t, self.font_size)
 
@@ -529,12 +739,8 @@ class NexusNoteApp:
         for k, item in self.nav_items.items():
             item.apply_style(
                 active=(k == self.mode_key),
-                bg=t.chrome,
-                hover_bg=t.surface_alt,
-                active_bg=t.accent_dim,
-                ink=t.ink,
-                muted=t.muted,
-                accent=t.accent,
+                bg=t.chrome, hover_bg=t.surface_alt, active_bg=t.accent_dim,
+                ink=t.ink, muted=t.muted, accent=t.accent,
             )
 
     def cycle_theme(self) -> None:
@@ -553,8 +759,7 @@ class NexusNoteApp:
         self._sidebar_open = not self._sidebar_open
 
     def toggle_fullscreen(self) -> None:
-        cur = bool(self.root.attributes("-fullscreen"))
-        self.root.attributes("-fullscreen", not cur)
+        self.root.attributes("-fullscreen", not bool(self.root.attributes("-fullscreen")))
 
     def change_font_size(self, delta: int, *, reset: bool = False) -> None:
         self.font_size = 11 if reset else max(9, min(24, self.font_size + delta))
@@ -563,18 +768,13 @@ class NexusNoteApp:
             v.apply_theme(t, self.font_size)
         self._show_toast(f"FONT // {self.font_size}PT")
 
-    # ── Operasi File Lokal ────────────────────────────────────────────────
-    def _confirm_discard(self, key: str | None = None) -> bool:
-        target = key or self.mode_key
-        if not self._dirty[target]:
+    # ── Operasi File Lokal & Vault (Pin / Arsip / Hapus) ──────────────────
+    def _confirm_discard_tab(self, tab: TabDoc) -> bool:
+        if not tab.dirty:
             return True
-        if target != self.mode_key:
-            self.switch_mode(target, silent=True)
-        meta = next(m for m in MODE_METAS if m.key == target)
-        name = self._files[target].name if self._files[target] else f"UNTITLED{meta.default_ext.upper()} ({meta.title})"
         ans = messagebox.askyesnocancel(
             "Unsaved Changes",
-            f"Simpan perubahan pada '{name}' sebelum melanjutkan?",
+            f"Simpan perubahan pada '{tab.label()}' sebelum melanjutkan?",
             parent=self.root,
         )
         if ans is None:
@@ -582,15 +782,9 @@ class NexusNoteApp:
         return self.save_file() if ans else True
 
     def new_file(self) -> None:
-        if not self._confirm_discard():
-            return
-        self.current_file = None
-        self.is_dirty = False
-        if self.active_view:
-            self.active_view.load_text("")
-        self._update_title()
-        self._refresh_telemetry()
-        self._show_toast("NEW WORKSPACE READY")
+        target_mode = self.mode_key if self.mode_key in VIEW_CLASSES else "notes"
+        self.create_tab(target_mode, silent=True)
+        self._show_toast("NEW TAB READY")
 
     def open_file(self) -> None:
         chosen = filedialog.askopenfilename(
@@ -600,28 +794,50 @@ class NexusNoteApp:
             self._load_file(Path(chosen))
 
     def _load_file(self, path: Path) -> None:
+        resolved = path.resolve()
+        # Jika file sudah terbuka di salah satu tab, langsung fokus ke tab tersebut
+        existing = next((t for t in self.tabs if t.path and t.path.resolve() == resolved), None)
+        if existing is not None:
+            self.activate_tab(existing.tab_id, silent=True)
+            self._show_toast(f"OPENED // {path.name}")
+            return
+
         try:
             raw = path.read_text(encoding="utf-8", errors="replace")
         except OSError as err:
             messagebox.showerror("Open Failed", str(err), parent=self.root)
             return
-        target, body = unpack_from_file(raw, path.suffix.lower())
-        if not self._confirm_discard(target):
-            return
-        self._files[target] = path
-        self._dirty[target] = False
-        self.switch_mode(target, silent=True, text_override=body)
+
+        target_mode, body, meta = unpack_from_file(raw, path.suffix.lower())
+        self._snapshot_active_tab()
+
+        # Gunakan ulang 1 tab kosong awal bila hanya ada 1 tab tak terpakai, selain itu buka tab baru
+        if len(self.tabs) == 1 and self.tabs[0].is_blank_untitled():
+            tab = self.tabs[0]
+            tab.mode, tab.path, tab.text, tab.meta, tab.dirty = target_mode, path, body, meta, False
+            self.activate_tab(tab.tab_id, silent=True)
+        else:
+            self.create_tab(target_mode, path=path, text=body, meta=meta, silent=True)
+
         self._remember_recent(path)
         self._show_toast(f"LOADED // {path.name}")
 
     def save_file(self) -> bool:
-        if self.current_file is None:
+        tab = self.active_tab
+        if tab is None:
+            self._show_toast("PILIH TAB CATATAN UNTUK MENYIMPAN")
+            return False
+        if tab.path is None:
             return self.save_file_as()
-        return self._write_file(self.current_file)
+        return self._write_file(tab.path)
 
     def save_file_as(self) -> bool:
-        meta = next(m for m in MODE_METAS if m.key == self.mode_key)
-        initial = self.current_file.name if self.current_file else f"nexus_{meta.key}{meta.default_ext}"
+        tab = self.active_tab
+        if tab is None:
+            self._show_toast("PILIH TAB CATATAN UNTUK MENYIMPAN")
+            return False
+        meta = MODE_BY_KEY[tab.mode]
+        initial = tab.path.name if tab.path else f"nexus_{meta.key}{meta.default_ext}"
         chosen = filedialog.asksaveasfilename(
             parent=self.root,
             title="Save File to Local Computer",
@@ -634,15 +850,22 @@ class NexusNoteApp:
         return self._write_file(Path(chosen))
 
     def _write_file(self, path: Path) -> bool:
-        content = self.active_view.dump_text() if self.active_view else ""
-        payload = pack_for_file(content, self.mode_key, path.suffix.lower())
+        tab = self.active_tab
+        if tab is None or self.active_view is None:
+            return False
+        content = self.active_view.dump_text()
+        meta = self.active_view.get_meta()
+        payload = pack_for_file(content, tab.mode, path.suffix.lower(), meta)
         try:
             path.write_text(payload, encoding="utf-8")
         except OSError as err:
             messagebox.showerror("Save Failed", str(err), parent=self.root)
             return False
-        self.current_file = path
-        self.is_dirty = False
+        tab.path = path
+        tab.text = content
+        tab.meta = meta
+        tab.dirty = False
+        self._render_tabs()
         self._update_title()
         self._remember_recent(path)
         self._show_toast(f"SAVED // {path.name}")
@@ -651,37 +874,61 @@ class NexusNoteApp:
     def _remember_recent(self, path: Path) -> None:
         s = str(path.resolve())
         self.recent_files = [s] + [p for p in self.recent_files if p != s]
-        self.recent_files = self.recent_files[:5]
-        self._render_recent()
+        self.recent_files = self.recent_files[:30]
+        self._sync_vault()
+        self._save_config()
 
-    def _render_recent(self) -> None:
-        for w in self.rec_box.winfo_children():
-            w.destroy()
-        t = THEMES[self.theme_key]
-        existing = [Path(p) for p in self.recent_files if Path(p).is_file()]
-        if not existing:
-            tk.Label(
-                self.rec_box, text="— belum ada —", font=("Cascadia Mono", 7),
-                bg=t.chrome, fg=t.muted, anchor="w", padx=4,
-            ).pack(fill="x")
-            return
-        for p in existing:
-            label = p.name if len(p.name) <= 20 else p.name[:17] + "..."
-            row = tk.Label(
-                self.rec_box,
-                text=f"› {label}",
-                font=("Cascadia Mono", 8),
-                bg=t.chrome,
-                fg=t.ink,
-                anchor="w",
-                padx=4,
-                pady=2,
-                cursor="hand2",
-            )
-            row.pack(fill="x")
-            row.bind("<Enter>", lambda _e, w=row: w.configure(bg=t.surface_alt, fg=t.accent))
-            row.bind("<Leave>", lambda _e, w=row: w.configure(bg=t.chrome, fg=t.ink))
-            row.bind("<Button-1>", lambda _e, target=p: self._load_file(target))
+    def _toggle_pin(self, key: str) -> bool:
+        if key in self.pinned_files:
+            self.pinned_files.remove(key)
+            pinned = False
+        else:
+            self.pinned_files.add(key)
+            self.archived_files.discard(key)  # Pin otomatis keluarkan dari arsip (ala Google Keep)
+            pinned = True
+        self._sync_vault()
+        self._save_config()
+        return pinned
+
+    def _toggle_archive(self, key: str) -> bool:
+        if key in self.archived_files:
+            self.archived_files.remove(key)
+            archived = False
+        else:
+            self.archived_files.add(key)
+            self.pinned_files.discard(key)  # Arsip otomatis lepas pin (ala Google Keep)
+            archived = True
+        self._sync_vault()
+        self._save_config()
+        return archived
+
+    def _remove_recent(self, key: str) -> None:
+        self.recent_files = [p for p in self.recent_files if p != key]
+        self.pinned_files.discard(key)
+        self.archived_files.discard(key)
+        self._sync_vault()
+        self._save_config()
+
+    def _delete_file_disk(self, path: Path) -> bool:
+        key = str(path.resolve())
+        try:
+            path.unlink(missing_ok=True)
+        except OSError as err:
+            messagebox.showerror("Delete Failed", str(err), parent=self.root)
+            return False
+        for tab in list(self.tabs):
+            if tab.path and str(tab.path.resolve()) == key:
+                tab.dirty = False
+                self.close_tab(tab.tab_id)
+        self._remove_recent(key)
+        return True
+
+    def _sync_vault(self) -> None:
+        v = self._views.get("vault")
+        if isinstance(v, VaultView):
+            v.set_data(self.recent_files, self.pinned_files, self.archived_files)
+            if self.mode_key == "vault":
+                self._refresh_telemetry()
 
     # ── Pencarian, Telemetri & Konfigurasi ────────────────────────────────
     def toggle_find_bar(self) -> None:
@@ -721,12 +968,14 @@ class NexusNoteApp:
             self._on_view_change()
             self._show_toast(f"REPLACED // {n} ITEMS")
 
-    def _on_view_change(self, key: str | None = None) -> None:
-        target = key or self.mode_key
-        if not self._dirty[target]:
-            self._dirty[target] = True
-            if target == self.mode_key:
-                self._update_title()
+    def _on_view_change(self) -> None:
+        if self._restoring:
+            return
+        tab = self.active_tab
+        if tab is not None and not tab.dirty:
+            tab.dirty = True
+            self._render_tabs()
+            self._update_title()
         if self._tel_job:
             self.root.after_cancel(self._tel_job)
         self._tel_job = self.root.after(100, self._refresh_telemetry)
@@ -740,10 +989,15 @@ class NexusNoteApp:
         self.metric_pill.configure(text=pill)
 
     def _update_title(self) -> None:
-        meta = next(m for m in MODE_METAS if m.key == self.mode_key)
-        name = self.current_file.name if self.current_file else f"UNTITLED{meta.default_ext.upper()}"
+        if self.mode_key == "vault":
+            self.file_badge.configure(text="VAULT // RECENT FILES")
+            self.root.title("VAULT — NEXUS NOTE")
+            return
+        tab = self.active_tab
+        ext = MODE_BY_KEY[self.mode_key].default_ext.upper()
+        name = tab.path.name if (tab and tab.path) else f"UNTITLED{ext}"
         short = name if len(name) <= 24 else name[:21] + "..."
-        dot = "● " if self.is_dirty else ""
+        dot = "● " if (tab and tab.dirty) else ""
         self.file_badge.configure(text=f"{dot}{short}")
         self.root.title(f"{dot}{name} — NEXUS NOTE")
 
@@ -772,6 +1026,8 @@ class NexusNoteApp:
                 else self._cfg.get("geometry", "1140x720")
             ),
             "recent": self.recent_files,
+            "pinned": sorted(self.pinned_files),
+            "archived": sorted(self.archived_files),
         }
         try:
             CONFIG_PATH.write_text(json.dumps(data, indent=2), encoding="utf-8")
@@ -779,9 +1035,12 @@ class NexusNoteApp:
             pass
 
     def _on_close(self) -> None:
-        for k in MODE_ORDER:
-            if self._dirty[k] and not self._confirm_discard(k):
-                return
+        self._snapshot_active_tab()
+        for tab in list(self.tabs):
+            if tab.dirty:
+                self.activate_tab(tab.tab_id, silent=True)
+                if not self._confirm_discard_tab(tab):
+                    return
         self._save_config()
         self.root.destroy()
 
